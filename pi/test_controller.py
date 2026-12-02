@@ -12,7 +12,7 @@ if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
 from config import GantryConfig, GrblConfig, Point3D
-from grbl_controller import MockGrblController
+from grbl_controller import MockGrblController, parse_grbl_status
 from gripper import GripperController
 from main import GantryOrchestrator
 from planner import (
@@ -21,6 +21,8 @@ from planner import (
     filter_disorganized_objects,
     select_nearest_to_origin,
 )
+from test_axes_jog import AxisJogSession
+from test_manual_pick_place import ManualCameraSession
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
 
 
@@ -237,6 +239,95 @@ class TestOpenCVRedDetection(unittest.TestCase):
         self.assertAlmostEqual(nearest.x, 25.0, delta=2.0)
         self.assertAlmostEqual(nearest.y, 30.0, delta=2.0)
         self.assertEqual(nearest.z, 10.0)
+
+
+class TestGrblStatusAndRelativeJog(unittest.TestCase):
+    def test_parse_grbl_status_mpos_and_wpos(self) -> None:
+        state, pos, label = parse_grbl_status("<Idle|MPos:12.500,34.000,-1.250|FS:0,0>")
+        self.assertEqual(state, "Idle")
+        self.assertEqual(label, "MPos")
+        self.assertEqual(pos, Point3D(12.5, 34.0, -1.25))
+
+        state2, pos2, label2 = parse_grbl_status("<Run|WPos:0.000,1.000,2.000|Bf:15,128>")
+        self.assertEqual(state2, "Run")
+        self.assertEqual(label2, "WPos")
+        self.assertEqual(pos2, Point3D(0.0, 1.0, 2.0))
+
+    def test_axis_jog_session_add_subtract_1mm_and_read_pos(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            keep, out = session.process_line("+x")
+            self.assertTrue(keep)
+            self.assertIn("X=1.000 mm", out)
+
+            session.process_line("-x")
+            session.process_line("+y")
+            session.process_line("+y")
+            session.process_line("-y")
+            session.process_line("+z")
+            session.process_line("z -1")
+
+            keep, pos_out = session.process_line("pos")
+            self.assertTrue(keep)
+            self.assertIn("X=0.000 mm, Y=1.000 mm, Z=0.000 mm", pos_out)
+
+            # Verify G91 relative mode is always followed by G90 restore
+            self.assertEqual(grbl.sent_commands[-1], "G90")
+            self.assertIn("G1 X1.000 F600.0", grbl.sent_commands)
+            self.assertIn("G1 Z-1.000 F600.0", grbl.sent_commands)
+
+
+class TestManualCameraSession(unittest.TestCase):
+    def test_typed_coordinates_follow_main_pick_and_place_flow(self) -> None:
+        cfg = replace(GantryConfig(), gripper_dwell_s=0.0)
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        gripper = GripperController(dwell_s=0.0)
+        planner = DropGridPlanner(cfg.drop_grid, cfg.workspace)
+
+        with grbl:
+            grbl.initialize()
+            orchestrator = GantryOrchestrator(cfg, grbl, gripper, planner)
+            session = ManualCameraSession(cfg, grbl, orchestrator, planner)
+
+            session.process_line("80 90")          # 2nd nearest (disorganized)
+            session.process_line("20 15 10")       # 1st nearest (disorganized)
+            session.process_line("160 220")        # Outside disorganized zone (ignored)
+            keep, msg = session.process_line("run")
+            self.assertTrue(keep)
+            self.assertIn("moved 2 object(s)", msg)
+
+            # Single immediate pick command continues from next drop slot (120, 280, 10)
+            keep, msg2 = session.process_line("pick 50 50")
+            self.assertTrue(keep)
+            self.assertIn("Moved 1 object", msg2)
+
+        self.assertEqual(
+            gripper.event_log,
+            [
+                "GRIPPER CLOSE",
+                "GRIPPER OPEN",
+                "GRIPPER CLOSE",
+                "GRIPPER OPEN",
+                "GRIPPER CLOSE",
+                "GRIPPER OPEN",
+            ],
+        )
+        xy_moves = [c for c in grbl.sent_commands if c.startswith("G1 X")]
+        self.assertEqual(
+            xy_moves,
+            [
+                "G1 X20.000 Y15.000 F600.0",
+                "G1 X180.000 Y280.000 F600.0",
+                "G1 X80.000 Y90.000 F600.0",
+                "G1 X150.000 Y280.000 F600.0",
+                "G1 X50.000 Y50.000 F600.0",
+                "G1 X120.000 Y280.000 F600.0",
+            ],
+        )
 
 
 if __name__ == "__main__":

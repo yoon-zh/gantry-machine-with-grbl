@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 try:
     import serial
@@ -17,6 +18,39 @@ from config import BoundingBox3D, GrblConfig, Point3D
 
 class GrblError(RuntimeError):
     """Raised on GRBL protocol errors, alarms, or motion timeouts."""
+
+
+_POS_FIELD_RE = re.compile(
+    r"(MPos|WPos):([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)"
+)
+
+
+def parse_grbl_status(report: str) -> Tuple[str, Optional[Point3D], str]:
+    """Parse a GRBL 1.1f '<State|MPos:x,y,z|...>' status report.
+
+    Returns ``(state, position_or_none, coord_label)`` where ``coord_label`` is
+    ``"MPos"``, ``"WPos"``, or ``""`` if no coordinate field was present.
+    """
+    cleaned = report.strip()
+    if not (cleaned.startswith("<") and cleaned.endswith(">")):
+        raise GrblError(f"Malformed GRBL status report: {report!r}")
+
+    inner = cleaned[1:-1]
+    parts = inner.split("|")
+    state = parts[0]
+
+    for field in parts[1:]:
+        match = _POS_FIELD_RE.fullmatch(field)
+        if match:
+            coord_label = match.group(1)
+            pos = Point3D(
+                float(match.group(2)),
+                float(match.group(3)),
+                float(match.group(4)),
+            )
+            return state, pos, coord_label
+
+    return state, None, ""
 
 
 class BaseGrblController(ABC):
@@ -59,6 +93,19 @@ class BaseGrblController(ABC):
     @abstractmethod
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         """Block until GRBL finishes executing all buffered motion and reports Idle."""
+
+    @abstractmethod
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        """Query current GRBL state and (X, Y, Z) position.
+
+        Returns ``(state, position, coord_label)`` where ``coord_label`` is e.g.
+        ``"MPos"`` or ``"WPos"``.
+        """
+
+    def get_position(self) -> Point3D:
+        """Return the current (X, Y, Z) position in mm."""
+        _, pos, _ = self.get_status()
+        return pos
 
     def __enter__(self) -> "BaseGrblController":
         self.connect()
@@ -190,6 +237,72 @@ class BaseGrblController(ABC):
         """Move Z at the current X and Y position."""
         return self.move_to(z=z, feed_rate=feed_rate, wait=wait)
 
+    def move_relative(
+        self,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        feed_rate: Optional[float] = None,
+        wait: bool = True,
+        enforce_bounds: bool = False,
+    ) -> str:
+        """Send a relative G91 linear jog move (capped at <= max axis speed) and restore G90.
+
+        Intended for manual axis-direction verification (e.g. +/-1 mm steps).
+        """
+        if dx == 0.0 and dy == 0.0 and dz == 0.0:
+            raise ValueError("At least one of dx, dy, or dz must be non-zero.")
+
+        effective_feed = (
+            self.grbl_config.feed_rate_mm_min if feed_rate is None else float(feed_rate)
+        )
+        max_feed = self.grbl_config.max_feed_rate_mm_min
+        if effective_feed <= 0 or effective_feed > max_feed + 1e-6:
+            raise ValueError(
+                f"Feed rate {effective_feed:.2f} mm/min violates speed limit "
+                f"(0 < F <= {max_feed:.2f} mm/min, i.e., {self.grbl_config.max_axis_speed_mm_s} mm/s)."
+            )
+
+        target = Point3D(
+            self._current_x + float(dx),
+            self._current_y + float(dy),
+            self._current_z + float(dz),
+        )
+        if enforce_bounds and not self.workspace.contains(target):
+            raise ValueError(
+                f"Relative target {target} is outside workspace bounds {self.workspace}."
+            )
+
+        tokens = ["G1"]
+        if dx != 0.0:
+            tokens.append(f"X{dx:.3f}")
+        if dy != 0.0:
+            tokens.append(f"Y{dy:.3f}")
+        if dz != 0.0:
+            tokens.append(f"Z{dz:.3f}")
+        tokens.append(f"F{effective_feed:.1f}")
+        cmd = " ".join(tokens)
+
+        self.send_command("G91")
+        try:
+            self.send_command(cmd)
+        finally:
+            self.send_command("G90")
+
+        self._current_x = target.x
+        self._current_y = target.y
+        self._current_z = target.z
+        if wait:
+            self.wait_for_idle()
+        return cmd
+
+    def set_work_origin_here(self) -> None:
+        """Set the current physical position as work coordinate (0, 0, 0) via G92."""
+        self.send_command("G92 X0 Y0 Z0")
+        self._current_x = 0.0
+        self._current_y = 0.0
+        self._current_z = 0.0
+
 
 class GrblController(BaseGrblController):
     """Real serial controller for GRBL 1.1f running on an Arduino Mega."""
@@ -284,6 +397,17 @@ class GrblController(BaseGrblController):
                 return line
         raise GrblError("Timed out waiting for GRBL status report ('?').")
 
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        """Query live GRBL state and position via '?'."""
+        report = self.query_status()
+        state, pos, label = parse_grbl_status(report)
+        if pos is None:
+            pos = Point3D(self._current_x, self._current_y, self._current_z)
+            label = label or "Tracked"
+        else:
+            self._current_x, self._current_y, self._current_z = pos.x, pos.y, pos.z
+        return state, pos, label
+
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         """Wait for GRBL's planner buffer to drain and machine state to become Idle."""
         # G4 P0 forces GRBL to synchronize planner completion before moving past it.
@@ -340,3 +464,11 @@ class MockGrblController(BaseGrblController):
 
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         self.logger.debug("[DRY-RUN] GRBL state: Idle")
+
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        pos = Point3D(
+            round(self._current_x, 3),
+            round(self._current_y, 3),
+            round(self._current_z, 3),
+        )
+        return "Idle", pos, "MPos (simulated)"
