@@ -1,4 +1,4 @@
-import serial
+import serial # pip install pyserial
 import time
 
 # Change this port to match your OS ('COM3' on Windows, '/dev/cu.usbmodem...' on Mac, '/dev/ttyACM0' on Pi)
