@@ -1,3 +1,3 @@
 ```bash
-pip install pyserial
+pip install -r pi/requirements.txt
 ```
