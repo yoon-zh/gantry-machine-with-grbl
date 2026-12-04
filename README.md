@@ -107,16 +107,35 @@ Interactive commands at `camera> `:
 - `park` / `pos` — move to scan park position or query current GRBL position
 - `quit` — exit
 
-### Step 3: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
+### Step 3: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
+Test OpenCV object detection, change target colors, and tune HSV thresholds for your lighting **without** connecting the gantry machine:
+
+```bash
+# 1. Discover available camera indices (useful for Intel RealSense D435i, etc.)
+python pi/test_camera_vision.py --list-cameras
+
+# 2. Launch live side-by-side detection + HSV mask viewer with tuning sliders
+python pi/test_camera_vision.py --camera 2 --color red
+
+# 3. Test without any physical camera using the built-in synthetic workspace image
+python pi/test_camera_vision.py --simulate-camera --color red
+```
+
+Interactive controls:
+- **Trackbars (`HSV & Lighting Tuning` window):** Adjust `H1_min/max`, `Use_H2` & `H2_min/max` (for wrap-around red), `S_min/max`, `V_min/max` (brightness/shadows), `Min_Area`, and `Morph_K` live.
+- **Click anywhere on the left camera feed:** Inspect the exact pixel `(H, S, V)` and mapped workspace `(X, Y)` mm coordinates.
+- **Hotkeys:** `1` = RED, `2` = GREEN, `3` = BLUE, `4` = YELLOW, `5` = ORANGE, `r` = reset sliders, `p` = print ready-to-paste `VisionConfig` values to terminal, `s` = save snapshot (`pi/vision_snapshot.png`) and HSV JSON (`pi/hsv_tuning.json`), `q` = quit.
+
+### Step 4: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
 Once the fixed camera is mounted above the `200 x 300 mm` bed, run the 4-corner homography calibration tool:
 
 ```bash
-python pi/calibrate_camera.py --camera 0
+python pi/calibrate_camera.py --camera 2
 ```
 
 Click the 4 workspace corners in order: `(0, 0)` -> `(200, 0)` -> `(200, 300)` -> `(0, 300)` mm, then press `Enter` or `Space` to save `pi/calibration.json`.
 
-### Step 4: Run the Full Main Controller (`pi/main.py`)
+### Step 5: Run the Full Main Controller (`pi/main.py`)
 
 ```bash
 # 1. Hardware-free test with simulated OpenCV workspace image

@@ -56,6 +56,16 @@ class CoordinateMapper:
         self.vision_config = vision_config
         self.logger = logger or logging.getLogger("gantry.vision")
         self._homography = homography_matrix
+        self._inv_homography = (
+            np.linalg.inv(homography_matrix)
+            if (homography_matrix is not None and np is not None)
+            else None
+        )
+
+    @property
+    def is_calibrated(self) -> bool:
+        """Return True if a 4-corner homography calibration is active."""
+        return self._homography is not None
 
     @classmethod
     def from_calibration_file(
@@ -115,6 +125,32 @@ class CoordinateMapper:
         x_mm = self.workspace.x_min + nx * (self.workspace.x_max - self.workspace.x_min)
         y_mm = self.workspace.y_min + ny * (self.workspace.y_max - self.workspace.y_min)
         return x_mm, y_mm
+
+    def world_to_pixel(
+        self,
+        x_mm: float,
+        y_mm: float,
+        frame_width: int,
+        frame_height: int,
+    ) -> Tuple[float, float]:
+        """Convert workspace (x_mm, y_mm) to image pixel coordinates (u, v)."""
+        if self._inv_homography is not None:
+            _require_opencv()
+            pt = np.array([[[x_mm, y_mm]]], dtype=np.float32)
+            mapped = cv2.perspectiveTransform(pt, self._inv_homography)[0][0]
+            return float(mapped[0]), float(mapped[1])
+
+        if frame_width <= 0 or frame_height <= 0:
+            raise ValueError("Frame dimensions must be positive.")
+
+        nx = (x_mm - self.workspace.x_min) / (self.workspace.x_max - self.workspace.x_min)
+        ny = (y_mm - self.workspace.y_min) / (self.workspace.y_max - self.workspace.y_min)
+        if self.vision_config.flip_x:
+            nx = 1.0 - nx
+        if self.vision_config.flip_y:
+            ny = 1.0 - ny
+
+        return nx * float(frame_width), ny * float(frame_height)
 
 
 class RedObjectDetector:

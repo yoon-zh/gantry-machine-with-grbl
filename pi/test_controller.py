@@ -22,6 +22,7 @@ from planner import (
     select_nearest_to_origin,
 )
 from test_axes_jog import AxisJogSession
+from test_camera_vision import COLOR_PRESETS, analyze_frame
 from test_manual_pick_place import ManualCameraSession
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
 
@@ -239,6 +240,38 @@ class TestOpenCVRedDetection(unittest.TestCase):
         self.assertAlmostEqual(nearest.x, 25.0, delta=2.0)
         self.assertAlmostEqual(nearest.y, 30.0, delta=2.0)
         self.assertEqual(nearest.z, 10.0)
+
+    def test_camera_vision_tool_switches_color_presets_and_maps_inverse(self) -> None:
+        cfg = GantryConfig()
+        frame = generate_synthetic_workspace_frame(cfg)
+        mapper = CoordinateMapper(cfg.workspace, cfg.vision, homography_matrix=None)
+
+        # Round-trip world_to_pixel <-> pixel_to_world
+        u, v = mapper.world_to_pixel(60.0, 80.0, frame.shape[1], frame.shape[0])
+        wx, wy = mapper.pixel_to_world(u, v, frame.shape[1], frame.shape[0])
+        self.assertAlmostEqual(wx, 60.0, delta=0.1)
+        self.assertAlmostEqual(wy, 80.0, delta=0.1)
+
+        # Switching preset to BLUE detects only the synthetic blue object at (35, 60)
+        blue_det, blue_disorg, blue_next, _, _ = analyze_frame(
+            frame, cfg, COLOR_PRESETS["blue"], mapper
+        )
+        self.assertEqual(len(blue_det), 1)
+        self.assertEqual(len(blue_disorg), 1)
+        self.assertIsNotNone(blue_next)
+        assert blue_next is not None
+        self.assertAlmostEqual(blue_next.x, 35.0, delta=2.0)
+        self.assertAlmostEqual(blue_next.y, 60.0, delta=2.0)
+
+        # Switching preset to GREEN detects only the synthetic green object at (60, 80)
+        green_det, _, green_next, _, _ = analyze_frame(
+            frame, cfg, COLOR_PRESETS["green"], mapper
+        )
+        self.assertEqual(len(green_det), 1)
+        self.assertIsNotNone(green_next)
+        assert green_next is not None
+        self.assertAlmostEqual(green_next.x, 60.0, delta=2.0)
+        self.assertAlmostEqual(green_next.y, 80.0, delta=2.0)
 
 
 class TestGrblStatusAndRelativeJog(unittest.TestCase):
