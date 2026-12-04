@@ -87,7 +87,7 @@ class BaseGrblController(ABC):
         """Close connection to GRBL."""
 
     @abstractmethod
-    def send_command(self, command: str) -> str:
+    def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
         """Send one G-code or GRBL '$' line and wait for acknowledgement."""
 
     @abstractmethod
@@ -173,7 +173,7 @@ class BaseGrblController(ABC):
         """Prepare GRBL modal state (mm, absolute positioning, mm/min feed)."""
         if home:
             self.logger.info("Running GRBL homing cycle ($H)...")
-            self.send_command("$H")
+            self.send_command("$H", timeout_s=self.grbl_config.idle_timeout_s)
             self.wait_for_idle()
         elif unlock:
             self.logger.info("Unlocking GRBL alarm lock ($X)...")
@@ -351,13 +351,18 @@ class GrblController(BaseGrblController):
             self._serial.close()
         self._serial = None
 
-    def send_command(self, command: str) -> str:
+    def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
         if self._serial is None or not self._serial.is_open:
             raise GrblError("Serial connection to GRBL is not open.")
 
         cleaned = command.strip()
         if not cleaned:
             return "ok"
+
+        effective_timeout = (
+            self.grbl_config.serial_timeout_s if timeout_s is None else float(timeout_s)
+        )
+        deadline = time.monotonic() + effective_timeout
 
         self.logger.info("GRBL >> %s", cleaned)
         self._serial.write((cleaned + "\n").encode("ascii"))
@@ -366,7 +371,11 @@ class GrblController(BaseGrblController):
         while True:
             raw = self._serial.readline()
             if not raw:
-                raise GrblError(f"Timed out waiting for GRBL response to '{cleaned}'.")
+                if time.monotonic() >= deadline:
+                    raise GrblError(
+                        f"Timed out after {effective_timeout:.1f}s waiting for GRBL response to '{cleaned}'."
+                    )
+                continue
             line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
@@ -410,13 +419,13 @@ class GrblController(BaseGrblController):
 
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         """Wait for GRBL's planner buffer to drain and machine state to become Idle."""
-        # G4 P0 forces GRBL to synchronize planner completion before moving past it.
-        self.send_command("G4 P0")
         effective_timeout = (
-            self.grbl_config.idle_timeout_s if timeout_s is None else timeout_s
+            self.grbl_config.idle_timeout_s if timeout_s is None else float(timeout_s)
         )
         deadline = time.monotonic() + effective_timeout
-        while time.monotonic() < deadline:
+        # G4 P0 forces GRBL to synchronize planner completion before moving past it.
+        self.send_command("G4 P0", timeout_s=effective_timeout)
+        while True:
             report = self.query_status()
             state = report[1:].split("|", 1)[0]
             self.logger.debug("GRBL status: %s", report)
@@ -424,8 +433,11 @@ class GrblController(BaseGrblController):
                 return
             if state == "Alarm":
                 raise GrblError(f"GRBL entered Alarm state while waiting for Idle: {report}")
+            if time.monotonic() >= deadline:
+                raise GrblError(
+                    f"Timed out after {effective_timeout:.1f}s waiting for GRBL Idle."
+                )
             time.sleep(self.grbl_config.idle_poll_interval_s)
-        raise GrblError(f"Timed out after {effective_timeout:.1f}s waiting for GRBL Idle.")
 
 
 class MockGrblController(BaseGrblController):
@@ -453,7 +465,7 @@ class MockGrblController(BaseGrblController):
         self.connected = False
         self.logger.info("[DRY-RUN] Closed mock GRBL controller")
 
-    def send_command(self, command: str) -> str:
+    def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
         if not self.connected:
             raise GrblError("Mock GRBL controller is not connected.")
         cleaned = command.strip()

@@ -37,6 +37,7 @@ Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
   zero               Set current physical position as work origin (G92 X0 Y0 Z0)
   home               Run GRBL homing cycle ($H)
   unlock             Unlock GRBL alarm lock ($X)
+  settings | $$      Print current GRBL EEPROM settings ($$)
   help               Show this help message
   quit | exit | q    Close GRBL connection and exit
 
@@ -119,13 +120,17 @@ class AxisJogSession:
             return True, f"Work origin set to (0, 0, 0) via G92.\n{self.format_position()}"
 
         if cmd == "home":
-            self.grbl.send_command("$H")
+            self.grbl.send_command("$H", timeout_s=self.config.grbl.idle_timeout_s)
             self.grbl.wait_for_idle()
             return True, f"Homing complete.\n{self.format_position()}"
 
         if cmd == "unlock":
             self.grbl.send_command("$X")
             return True, f"GRBL unlocked ($X).\n{self.format_position()}"
+
+        if cmd in ("settings", "$$"):
+            self.grbl.send_command("$$")
+            return True, "Printed GRBL settings ($$)."
 
         if cmd == "step":
             if len(tokens) != 2:

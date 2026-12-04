@@ -12,7 +12,7 @@ if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
 from config import GantryConfig, GrblConfig, Point3D
-from grbl_controller import MockGrblController, parse_grbl_status
+from grbl_controller import GrblController, GrblError, MockGrblController, parse_grbl_status
 from gripper import GripperController
 from main import GantryOrchestrator
 from planner import (
@@ -312,6 +312,64 @@ class TestGrblStatusAndRelativeJog(unittest.TestCase):
             self.assertEqual(grbl.sent_commands[-1], "G90")
             self.assertIn("G1 X1.000 F600.0", grbl.sent_commands)
             self.assertIn("G1 Z-1.000 F600.0", grbl.sent_commands)
+
+            keep_settings, msg_settings = session.process_line("$$")
+            self.assertTrue(keep_settings)
+            self.assertIn("$$", msg_settings)
+            self.assertEqual(grbl.sent_commands[-1], "$$")
+
+    def test_wait_for_idle_waits_past_single_serial_read_timeout(self) -> None:
+        class FakeSerial:
+            is_open = True
+
+            def __init__(self) -> None:
+                self.written: list[bytes] = []
+                self._responses: list[bytes] = [
+                    b"",
+                    b"",
+                    b"ok\n",
+                    b"<Idle|MPos:0.000,10.000,0.000|FS:0,0>\n",
+                ]
+
+            def write(self, data: bytes) -> int:
+                self.written.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                if self._responses:
+                    return self._responses.pop(0)
+                return b""
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        fake_serial = FakeSerial()
+        grbl._serial = fake_serial
+
+        grbl.wait_for_idle(timeout_s=5.0)
+        self.assertEqual(fake_serial.written, [b"G4 P0\n", b"?"])
+
+    def test_send_command_raises_after_custom_timeout(self) -> None:
+        class SilentSerial:
+            is_open = True
+
+            def write(self, data: bytes) -> int:
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return b""
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        grbl._serial = SilentSerial()
+
+        with self.assertRaises(GrblError):
+            grbl.send_command("G4 P0", timeout_s=0.05)
 
 
 class TestManualCameraSession(unittest.TestCase):
