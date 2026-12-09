@@ -5,7 +5,7 @@ Control software for a 3-axis gantry machine prototype equipped with a fixed ove
 - **Lower controller:** Arduino Mega running `grbl-Mega-1.1f.20170802` (`115200` baud over USB serial).
 - **Main controller (`pi/`):** Python application (laptop or Raspberry Pi) using OpenCV to detect **RED** objects in the disorganized zone `(0, 0, 0)` to `(100, 150, 100)` mm within a `200 x 300 x 100` mm workspace, pick the object nearest to `(0, 0, 0)` first, and place objects on a grid starting at `(180, 280, 10)` mm (`X` decrements by `30` mm down to `30` mm, then `Y` decrements by `30` mm and repeats).
 - **Speed limit:** Capped at `10 mm/s` (`600 mm/min`, `F600`) per axis.
-- **Gripper placeholder:** Logs `GRIPPER CLOSE` / `GRIPPER OPEN` on the host controller without sending GRBL gripper commands.
+- **Gripper:** Main controller still uses placeholder logging (`GRIPPER CLOSE` / `GRIPPER OPEN` in `pi/gripper.py`); standalone pneumatic gripper testing is supported via `pi/test_gripper.py` on Arduino Mega `D8` (`M8` / `M9`).
 
 ---
 
@@ -59,6 +59,16 @@ pip install -r pi/requirements.txt
 
 This installs `pyserial`, `opencv-python`, and `numpy`.
 
+### 1.4 Pneumatic Gripper Pinout (No GRBL Firmware Changes)
+Under the default `CPU_MAP_2560_INITIAL` configuration in `grbl-Mega-1.1f.20170802/grbl/config.h`, GRBL's `COOLANT_FLOOD` output in `grbl-Mega-1.1f.20170802/grbl/cpu_map.h` provides a built-in digital ON/OFF pin without modifying GRBL:
+
+- **Arduino Mega Pin:** **Digital Pin 8 (`D8`)** (`PORTH` bit 5, `COOLANT_FLOOD`)
+- **Serial G-code Commands (`115200` baud):**
+  - `M8` — Drives `D8` **HIGH (`5V`)** (default: **close** gripper)
+  - `M9` — Drives `D8` **LOW (`0V`)** (default: **open** gripper; also forced LOW automatically by GRBL on boot, reset, alarm/abort, and `M2`/`M30` program end)
+- **Relay Wiring & Polarity:** Connect Arduino Mega `D8` -> relay `IN` (plus `5V` -> `VCC` and `GND` -> `GND`), and wire the solenoid valve power through the relay switch terminals (`COM` + `NO` or `NC`). Many 5V relay modules are active-LOW (energize at `0V`); either choose the `NO`/`NC` terminal that keeps the gripper open when `D8 = 0V` (`M9`), or pass `--invert` to `pi/test_gripper.py`.
+- *(Optional notes: `COOLANT_MIST` on Digital Pin 9 via `M7`/`M9` is also available if a second digital output is needed; if `CPU_MAP_2560_RAMPS_BOARD` is used instead, `COOLANT_FLOOD` maps to Digital Pin 10.)*
+
 ---
 
 ## 2. Recommended Commissioning & Usage Workflow
@@ -88,7 +98,32 @@ Interactive commands at `jog> `:
 
 > **Tip:** If an axis moves opposite to the expected positive direction when sent `+1 mm`, invert its direction in GRBL with `$3=<mask>` (X = `1`, Y = `2`, Z = `4`; sum values to invert multiple axes).
 
-### Step 2: Test Pick-and-Place Without a Camera (`pi/test_manual_pick_place.py`)
+### Step 2: Test the Pneumatic Gripper (`pi/test_gripper.py`)
+Use this standalone script to test opening and closing the solenoid valve on Arduino Mega **Digital Pin 8 (`D8`)** via GRBL `M8`/`M9` commands before integrating it into the main controller:
+
+```bash
+# Real hardware (use --unlock if GRBL boots in Alarm lock)
+python pi/test_gripper.py --port COM3 --unlock
+
+# Real hardware with an active-LOW relay (swaps M8/M9 mapping)
+python pi/test_gripper.py --port COM3 --unlock --invert
+
+# Dry-run without Arduino Mega
+python pi/test_gripper.py --dry-run
+```
+
+Interactive commands at `gripper> `:
+- `close` / `c` / `1` — close gripper (`M8` -> `D8 HIGH / 5V`, or `M9` with `--invert`)
+- `open` / `o` / `0` — open gripper (`M9` -> `D8 LOW / 0V`, or `M8` with `--invert`)
+- `toggle` / `t` — toggle between open and closed
+- `cycle [count] [delay]` — run `count` close/open cycles (defaults: `1` cycle, `1.0 s` delay)
+- `m8` / `m9` — send raw `M8` (`5V`) or `M9` (`0V`) directly
+- `status` / `s` / `?` — read current GRBL state, `D8` level, and gripper state
+- `dwell <seconds>` — set post-actuation dwell time (default `0.25 s`)
+- `unlock` / `$$` — send GRBL `$X` unlock or print `$$` settings
+- `quit` — de-energize `D8` (`M9`), close serial port, and exit
+
+### Step 3: Test Pick-and-Place Without a Camera (`pi/test_manual_pick_place.py`)
 Type object coordinates in place of the camera while running the exact same main-controller logic (disorganized-zone filtering, nearest-to-origin priority, GRBL `G1 ... F600` moves, placeholder `GRIPPER CLOSE` / `GRIPPER OPEN`, and drop-grid placement):
 
 ```bash
@@ -107,7 +142,7 @@ Interactive commands at `camera> `:
 - `park` / `pos` — move to scan park position or query current GRBL position
 - `quit` — exit
 
-### Step 3: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
+### Step 4: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
 Test OpenCV object detection, change target colors, and tune HSV thresholds for your lighting **without** connecting the gantry machine:
 
 ```bash
@@ -126,7 +161,7 @@ Interactive controls:
 - **Click anywhere on the left camera feed:** Inspect the exact pixel `(H, S, V)` and mapped workspace `(X, Y)` mm coordinates.
 - **Hotkeys:** `1` = RED, `2` = GREEN, `3` = BLUE, `4` = YELLOW, `5` = ORANGE, `r` = reset sliders, `p` = print ready-to-paste `VisionConfig` values to terminal, `s` = save snapshot (`pi/vision_snapshot.png`) and HSV JSON (`pi/hsv_tuning.json`), `q` = quit.
 
-### Step 4: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
+### Step 5: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
 Once the fixed camera is mounted above the `200 x 300 mm` bed, run the 4-corner homography calibration tool:
 
 ```bash
@@ -135,7 +170,7 @@ python pi/calibrate_camera.py --camera 2
 
 Click the 4 workspace corners in order: `(0, 0)` -> `(200, 0)` -> `(200, 300)` -> `(0, 300)` mm, then press `Enter` or `Space` to save `pi/calibration.json`.
 
-### Step 5: Run the Full Main Controller (`pi/main.py`)
+### Step 6: Run the Full Main Controller (`pi/main.py`)
 
 ```bash
 # 1. Hardware-free test with simulated OpenCV workspace image
