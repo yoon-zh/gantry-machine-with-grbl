@@ -75,12 +75,17 @@ Under the default `CPU_MAP_2560_INITIAL` configuration in `grbl-Mega-1.1f.201708
 
 Every script supports `--dry-run` so you can test command flows without connecting the Arduino Mega. Replace `COM3` with your serial port (e.g. `/dev/ttyACM0` on Raspberry Pi).
 
-### Step 1: Verify Axis Directions & Starting Position (`pi/test_axes_jog.py`)
-Use this script first to confirm each axis starts at the expected position and that `+1 mm` moves in the expected positive direction for `X`, `Y`, and `Z`:
+### Step 1: Verify Axis Directions & Limit Switches (`pi/test_axes_jog.py`)
+Use this script first to verify limit switches (`X` -> `D10`, `Y` -> `D11`, `Z` -> `D12` per `CPU_MAP_2560_INITIAL`), confirm each axis starts at the expected position, and check that `+1 mm` moves in the expected positive direction for `X`, `Y`, and `Z`:
 
 ```bash
-# Real hardware
+# Real hardware (automatically sets GRBL $5=0 for SN04-N NPN-NO active-LOW sensors and $21=1 hard limits)
 python pi/test_axes_jog.py --port COM3
+
+# Optional: specify which side each limit switch sits on (blocks driving deeper into a triggered switch)
+python pi/test_axes_jog.py --port COM3 --limit-side x:-,y:-,z:+
+
+# Optional flags: --invert-limits ($5=1 for NC/active-HIGH) | --no-hard-limits (leave $5/$21 unchanged)
 
 # Dry-run without Arduino Mega
 python pi/test_axes_jog.py --dry-run
@@ -90,10 +95,13 @@ Interactive commands at `jog> `:
 - `+x` / `-x` (or `x +1` / `x -1`) — add or subtract `1 mm` on X
 - `+y` / `-y` (or `y +1` / `y -1`) — add or subtract `1 mm` on Y
 - `+z` / `-z` (or `z +1` / `z -1`) — add or subtract `1 mm` on Z
-- `pos` (or `?`) — read live GRBL state and `(X, Y, Z)` position
+- `pos` (or `?`) — read live GRBL state, `(X, Y, Z)` position, and limit pin states
+- `limits` (or `lim`) — print `X (D10)`, `Y (D11)`, `Z (D12)` limit-switch states (`TRIGGERED`/`CLEAR`)
+- `watch` — poll and print limit-switch transitions live until `Ctrl-C`
+- `backoff <axis> <mm>` — carefully jog off a triggered switch when its side is unknown (`<= 10 mm`)
 - `step <mm>` — change default step size (default `1.0 mm`)
 - `zero` — set current physical position as work origin `(0, 0, 0)` via `G92`
-- `home` / `unlock` — send GRBL `$H` or `$X`
+- `home` / `unlock` / `reset` — send GRBL `$H`, `$X` (restoring `G21`/`G90`/`G94`), or `Ctrl-X` soft reset
 - `quit` — close serial port and exit
 
 > **Tip:** If an axis moves opposite to the expected positive direction when sent `+1 mm`, invert its direction in GRBL with `$3=<mask>` (X = `1`, Y = `2`, Z = `4`; sum values to invert multiple axes).

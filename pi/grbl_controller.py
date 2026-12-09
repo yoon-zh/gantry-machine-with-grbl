@@ -6,7 +6,8 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 try:
     import serial
@@ -20,17 +21,50 @@ class GrblError(RuntimeError):
     """Raised on GRBL protocol errors, alarms, or motion timeouts."""
 
 
+class GrblAlarmError(GrblError):
+    """Raised when GRBL enters an ALARM state (e.g. ALARM:1 hard limit)."""
+
+    def __init__(
+        self,
+        message: str,
+        alarm_code: Optional[int] = None,
+        raw_line: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.alarm_code = alarm_code
+        self.raw_line = raw_line
+
+
+def _parse_alarm_code(line: str) -> Optional[int]:
+    match = re.search(r"ALARM:\s*(\d+)", line, re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 _POS_FIELD_RE = re.compile(
     r"(MPos|WPos):([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)"
 )
+_PIN_FIELD_RE = re.compile(r"Pn:([A-Za-z]+)")
+_SETTING_LINE_RE = re.compile(r"^\$(\d+)=(.+)$")
 
 
-def parse_grbl_status(report: str) -> Tuple[str, Optional[Point3D], str]:
-    """Parse a GRBL 1.1f '<State|MPos:x,y,z|...>' status report.
+@dataclass(frozen=True)
+class GrblStatus:
+    """Parsed GRBL 1.1f real-time status report including pin states."""
 
-    Returns ``(state, position_or_none, coord_label)`` where ``coord_label`` is
-    ``"MPos"``, ``"WPos"``, or ``""`` if no coordinate field was present.
-    """
+    state: str
+    position: Optional[Point3D]
+    coord_label: str
+    pins: FrozenSet[str] = frozenset()
+    raw_report: str = ""
+
+    @property
+    def limit_pins(self) -> Tuple[str, ...]:
+        """Return active limit-switch axes in canonical (X, Y, Z) order."""
+        return tuple(axis for axis in ("X", "Y", "Z") if axis in self.pins)
+
+
+def parse_grbl_status_full(report: str) -> GrblStatus:
+    """Parse a GRBL 1.1f '<State|MPos:x,y,z|Pn:XYZ|...>' status report."""
     cleaned = report.strip()
     if not (cleaned.startswith("<") and cleaned.endswith(">")):
         raise GrblError(f"Malformed GRBL status report: {report!r}")
@@ -39,18 +73,42 @@ def parse_grbl_status(report: str) -> Tuple[str, Optional[Point3D], str]:
     parts = inner.split("|")
     state = parts[0]
 
-    for field in parts[1:]:
-        match = _POS_FIELD_RE.fullmatch(field)
-        if match:
-            coord_label = match.group(1)
-            pos = Point3D(
-                float(match.group(2)),
-                float(match.group(3)),
-                float(match.group(4)),
-            )
-            return state, pos, coord_label
+    pos: Optional[Point3D] = None
+    coord_label = ""
+    pins: FrozenSet[str] = frozenset()
 
-    return state, None, ""
+    for field in parts[1:]:
+        if pos is None:
+            pos_match = _POS_FIELD_RE.fullmatch(field)
+            if pos_match:
+                coord_label = pos_match.group(1)
+                pos = Point3D(
+                    float(pos_match.group(2)),
+                    float(pos_match.group(3)),
+                    float(pos_match.group(4)),
+                )
+                continue
+        pin_match = _PIN_FIELD_RE.fullmatch(field)
+        if pin_match:
+            pins = frozenset(pin_match.group(1).upper())
+
+    return GrblStatus(
+        state=state,
+        position=pos,
+        coord_label=coord_label,
+        pins=pins,
+        raw_report=cleaned,
+    )
+
+
+def parse_grbl_status(report: str) -> Tuple[str, Optional[Point3D], str]:
+    """Parse a GRBL 1.1f '<State|MPos:x,y,z|...>' status report.
+
+    Returns ``(state, position_or_none, coord_label)`` where ``coord_label`` is
+    ``"MPos"``, ``"WPos"``, or ``""`` if no coordinate field was present.
+    """
+    parsed = parse_grbl_status_full(report)
+    return parsed.state, parsed.position, parsed.coord_label
 
 
 class BaseGrblController(ABC):
@@ -101,6 +159,43 @@ class BaseGrblController(ABC):
         Returns ``(state, position, coord_label)`` where ``coord_label`` is e.g.
         ``"MPos"`` or ``"WPos"``.
         """
+
+    @abstractmethod
+    def get_detailed_status(self) -> GrblStatus:
+        """Query current GRBL state, (X, Y, Z) position, and input pin states."""
+
+    @abstractmethod
+    def soft_reset(self) -> List[str]:
+        """Send GRBL real-time soft reset (Ctrl-X / 0x18) and drain startup messages."""
+
+    @abstractmethod
+    def read_settings(self) -> Dict[int, str]:
+        """Read GRBL EEPROM settings via ``$$`` as ``{setting_id: value_str}``."""
+
+    def ensure_modal_state(self) -> None:
+        """Send G21 (mm), G90 (absolute), and G94 (mm/min) modal setup commands."""
+        self.send_command("G21")
+        self.send_command("G90")
+        self.send_command("G94")
+
+    def configure_hard_limits(
+        self,
+        enable: bool = True,
+        invert_pins: bool = False,
+    ) -> Dict[int, str]:
+        """Ensure GRBL EEPROM ``$5`` (limit invert) and ``$21`` (hard limits) match config."""
+        current = self.read_settings()
+        target_invert = "1" if invert_pins else "0"
+        target_hard = "1" if enable else "0"
+
+        if current.get(5) != target_invert:
+            self.logger.info("Setting GRBL $5=%s (limit pin invert)...", target_invert)
+            self.send_command(f"$5={target_invert}")
+        if current.get(21) != target_hard:
+            self.logger.info("Setting GRBL $21=%s (hard limits)...", target_hard)
+            self.send_command(f"$21={target_hard}")
+
+        return {5: target_invert, 21: target_hard}
 
     def get_position(self) -> Point3D:
         """Return the current (X, Y, Z) position in mm."""
@@ -169,6 +264,7 @@ class BaseGrblController(ABC):
         home: bool = False,
         unlock: bool = False,
         configure_grbl_limits: bool = False,
+        allow_alarm: bool = False,
     ) -> None:
         """Prepare GRBL modal state (mm, absolute positioning, mm/min feed)."""
         if home:
@@ -192,10 +288,17 @@ class BaseGrblController(ABC):
             self.send_command(f"$131={self.workspace.y_max:.1f}")
             self.send_command(f"$132={self.workspace.z_max:.1f}")
 
+        if allow_alarm:
+            status = self.get_detailed_status()
+            if status.state == "Alarm":
+                self.logger.warning(
+                    "GRBL is in Alarm state on startup (limits=%s); skipping G21/G90/G94 until unlocked.",
+                    ",".join(status.limit_pins) or "none",
+                )
+                return
+
         # G21: millimeter mode, G90: absolute coordinates, G94: units per minute feed mode
-        self.send_command("G21")
-        self.send_command("G90")
-        self.send_command("G94")
+        self.ensure_modal_state()
 
     def move_to(
         self,
@@ -286,8 +389,16 @@ class BaseGrblController(ABC):
         self.send_command("G91")
         try:
             self.send_command(cmd)
-        finally:
-            self.send_command("G90")
+        except GrblAlarmError:
+            # Do not send G90 while GRBL is halted on an alarm; let caller soft-reset/recover.
+            raise
+        except Exception:
+            try:
+                self.send_command("G90")
+            except GrblError:
+                pass
+            raise
+        self.send_command("G90")
 
         self._current_x = target.x
         self._current_y = target.y
@@ -351,13 +462,15 @@ class GrblController(BaseGrblController):
             self._serial.close()
         self._serial = None
 
-    def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
+    def _send_command_collect(
+        self, command: str, timeout_s: Optional[float] = None
+    ) -> List[str]:
         if self._serial is None or not self._serial.is_open:
             raise GrblError("Serial connection to GRBL is not open.")
 
         cleaned = command.strip()
         if not cleaned:
-            return "ok"
+            return []
 
         effective_timeout = (
             self.grbl_config.serial_timeout_s if timeout_s is None else float(timeout_s)
@@ -368,6 +481,7 @@ class GrblController(BaseGrblController):
         self._serial.write((cleaned + "\n").encode("ascii"))
         self._serial.flush()
 
+        info_lines: List[str] = []
         while True:
             raw = self._serial.readline()
             if not raw:
@@ -381,13 +495,31 @@ class GrblController(BaseGrblController):
                 continue
             self.logger.debug("GRBL << %s", line)
             if line == "ok":
-                return line
+                return info_lines
             if line.lower().startswith("error:"):
                 raise GrblError(f"GRBL rejected '{cleaned}': {line}")
             if line.upper().startswith("ALARM:"):
-                raise GrblError(f"GRBL entered alarm state on '{cleaned}': {line}")
+                raise GrblAlarmError(
+                    f"GRBL entered alarm state on '{cleaned}': {line}",
+                    alarm_code=_parse_alarm_code(line),
+                    raw_line=line,
+                )
             # Informational lines like [MSG:...] or $$ output are logged while awaiting ok
             self.logger.info("GRBL info: %s", line)
+            info_lines.append(line)
+
+    def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
+        self._send_command_collect(command, timeout_s=timeout_s)
+        return "ok"
+
+    def read_settings(self) -> Dict[int, str]:
+        lines = self._send_command_collect("$$")
+        settings: Dict[int, str] = {}
+        for line in lines:
+            match = _SETTING_LINE_RE.match(line)
+            if match:
+                settings[int(match.group(1))] = match.group(2).strip()
+        return settings
 
     def query_status(self) -> str:
         """Send GRBL real-time '?' status query and return the '<State|...>' report."""
@@ -402,20 +534,59 @@ class GrblController(BaseGrblController):
             if not raw:
                 continue
             line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line.upper().startswith("ALARM:"):
+                raise GrblAlarmError(
+                    f"GRBL reported alarm during status query: {line}",
+                    alarm_code=_parse_alarm_code(line),
+                    raw_line=line,
+                )
             if line.startswith("<") and line.endswith(">"):
                 return line
         raise GrblError("Timed out waiting for GRBL status report ('?').")
 
-    def get_status(self) -> Tuple[str, Point3D, str]:
-        """Query live GRBL state and position via '?'."""
+    def get_detailed_status(self) -> GrblStatus:
+        """Query live GRBL state, position, and pin states via '?'."""
         report = self.query_status()
-        state, pos, label = parse_grbl_status(report)
+        parsed = parse_grbl_status_full(report)
+        pos = parsed.position
+        label = parsed.coord_label
         if pos is None:
             pos = Point3D(self._current_x, self._current_y, self._current_z)
             label = label or "Tracked"
         else:
             self._current_x, self._current_y, self._current_z = pos.x, pos.y, pos.z
-        return state, pos, label
+        return GrblStatus(
+            state=parsed.state,
+            position=pos,
+            coord_label=label,
+            pins=parsed.pins,
+            raw_report=parsed.raw_report,
+        )
+
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        """Query live GRBL state and position via '?'."""
+        detailed = self.get_detailed_status()
+        assert detailed.position is not None
+        return detailed.state, detailed.position, detailed.coord_label
+
+    def soft_reset(self, wait_s: float = 0.5) -> List[str]:
+        """Send GRBL real-time Ctrl-X (0x18) soft reset and drain startup messages."""
+        if self._serial is None or not self._serial.is_open:
+            raise GrblError("Serial connection to GRBL is not open.")
+        self.logger.warning("Sending GRBL soft reset (Ctrl-X / 0x18)...")
+        self._serial.write(b"\x18")
+        self._serial.flush()
+        time.sleep(wait_s)
+        lines: List[str] = []
+        while self._serial.in_waiting > 0:
+            line = self._serial.readline().decode("utf-8", errors="replace").strip()
+            if line:
+                self.logger.info("GRBL reset: %s", line)
+                lines.append(line)
+        self._serial.reset_input_buffer()
+        return lines
 
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         """Wait for GRBL's planner buffer to drain and machine state to become Idle."""
@@ -432,7 +603,11 @@ class GrblController(BaseGrblController):
             if state == "Idle":
                 return
             if state == "Alarm":
-                raise GrblError(f"GRBL entered Alarm state while waiting for Idle: {report}")
+                raise GrblAlarmError(
+                    f"GRBL entered Alarm state while waiting for Idle: {report}",
+                    alarm_code=None,
+                    raw_line=report,
+                )
             if time.monotonic() >= deadline:
                 raise GrblError(
                     f"Timed out after {effective_timeout:.1f}s waiting for GRBL Idle."
@@ -452,6 +627,10 @@ class MockGrblController(BaseGrblController):
         super().__init__(grbl_config=grbl_config, workspace=workspace, logger=logger)
         self.sent_commands: List[str] = []
         self.connected: bool = False
+        self.state: str = "Idle"
+        self.active_limit_pins: set[str] = set()
+        self.settings: Dict[int, str] = {5: "0", 21: "0", 22: "0"}
+        self.soft_reset_count: int = 0
 
     def connect(self) -> None:
         self.connected = True
@@ -470,17 +649,62 @@ class MockGrblController(BaseGrblController):
             raise GrblError("Mock GRBL controller is not connected.")
         cleaned = command.strip()
         if cleaned:
+            upper = cleaned.upper()
+            if not cleaned.startswith("$") and self.state == "Alarm":
+                raise GrblError(f"GRBL rejected '{cleaned}': error:9")
             self.sent_commands.append(cleaned)
             self.logger.info("[DRY-RUN] GRBL >> %s", cleaned)
+            setting_match = _SETTING_LINE_RE.match(cleaned)
+            if setting_match:
+                self.settings[int(setting_match.group(1))] = setting_match.group(2).strip()
+            elif upper == "$X":
+                if self.state == "Alarm":
+                    self.state = "Idle"
+            elif upper == "$H":
+                self.state = "Idle"
         return "ok"
 
-    def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
-        self.logger.debug("[DRY-RUN] GRBL state: Idle")
+    def read_settings(self) -> Dict[int, str]:
+        if not self.connected:
+            raise GrblError("Mock GRBL controller is not connected.")
+        self.sent_commands.append("$$")
+        self.logger.info("[DRY-RUN] GRBL >> $$")
+        return dict(self.settings)
 
-    def get_status(self) -> Tuple[str, Point3D, str]:
+    def soft_reset(self) -> List[str]:
+        if not self.connected:
+            raise GrblError("Mock GRBL controller is not connected.")
+        self.soft_reset_count += 1
+        self.sent_commands.append("<CTRL-X>")
+        self.logger.warning("[DRY-RUN] GRBL soft reset (Ctrl-X)")
+        if self.active_limit_pins and self.settings.get(21) == "1":
+            self.state = "Alarm"
+            return [
+                "Grbl 1.1f ['$' for help]",
+                "[MSG:Check Limits]",
+                "[MSG:'$H'|'$X' to unlock]",
+            ]
+        if self.state == "Alarm":
+            return ["Grbl 1.1f ['$' for help]", "[MSG:'$H'|'$X' to unlock]"]
+        return ["Grbl 1.1f ['$' for help]"]
+
+    def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
+        self.logger.debug("[DRY-RUN] GRBL state: %s", self.state)
+
+    def get_detailed_status(self) -> GrblStatus:
         pos = Point3D(
             round(self._current_x, 3),
             round(self._current_y, 3),
             round(self._current_z, 3),
         )
-        return "Idle", pos, "MPos (simulated)"
+        return GrblStatus(
+            state=self.state,
+            position=pos,
+            coord_label="MPos (simulated)",
+            pins=frozenset(self.active_limit_pins),
+        )
+
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        detailed = self.get_detailed_status()
+        assert detailed.position is not None
+        return detailed.state, detailed.position, detailed.coord_label

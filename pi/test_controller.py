@@ -12,7 +12,14 @@ if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
 from config import GantryConfig, GrblConfig, Point3D
-from grbl_controller import GrblController, GrblError, MockGrblController, parse_grbl_status
+from grbl_controller import (
+    GrblAlarmError,
+    GrblController,
+    GrblError,
+    MockGrblController,
+    parse_grbl_status,
+    parse_grbl_status_full,
+)
 from gripper import GripperController
 from main import GantryOrchestrator
 from planner import (
@@ -21,7 +28,7 @@ from planner import (
     filter_disorganized_objects,
     select_nearest_to_origin,
 )
-from test_axes_jog import AxisJogSession
+from test_axes_jog import AxisJogSession, parse_limit_sides
 from test_camera_vision import COLOR_PRESETS, analyze_frame
 from test_manual_pick_place import ManualCameraSession
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
@@ -419,6 +426,219 @@ class TestManualCameraSession(unittest.TestCase):
                 "G1 X120.000 Y280.000 F600.0",
             ],
         )
+
+
+class TestLimitSwitchSupport(unittest.TestCase):
+    def test_parse_grbl_status_full_parses_pin_states(self) -> None:
+        s1 = parse_grbl_status_full("<Idle|MPos:1.000,2.000,3.000|FS:0,0|Pn:X>")
+        self.assertEqual(s1.state, "Idle")
+        self.assertEqual(s1.position, Point3D(1.0, 2.0, 3.0))
+        self.assertEqual(s1.limit_pins, ("X",))
+
+        s2 = parse_grbl_status_full("<Alarm|MPos:0.000,0.000,0.000|Pn:XYZ>")
+        self.assertEqual(s2.limit_pins, ("X", "Y", "Z"))
+
+        s3 = parse_grbl_status_full("<Idle|MPos:0.000,0.000,0.000|Pn:PY>")
+        self.assertEqual(s3.pins, frozenset({"P", "Y"}))
+        self.assertEqual(s3.limit_pins, ("Y",))
+
+        s4 = parse_grbl_status_full("<Idle|MPos:0.000,0.000,0.000|FS:0,0>")
+        self.assertEqual(s4.pins, frozenset())
+        self.assertEqual(s4.limit_pins, ())
+
+    def test_configure_hard_limits_idempotent_and_invert(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            # Initially $5=0 and $21=0 -> should only write $21=1
+            res1 = grbl.configure_hard_limits(enable=True, invert_pins=False)
+            self.assertEqual(res1, {5: "0", 21: "1"})
+            self.assertEqual(grbl.sent_commands, ["$$", "$21=1"])
+
+            # Already configured -> skips EEPROM writes
+            grbl.sent_commands.clear()
+            res2 = grbl.configure_hard_limits(enable=True, invert_pins=False)
+            self.assertEqual(res2, {5: "0", 21: "1"})
+            self.assertEqual(grbl.sent_commands, ["$$"])
+
+            # Invert pins -> writes $5=1
+            grbl.sent_commands.clear()
+            res3 = grbl.configure_hard_limits(enable=True, invert_pins=True)
+            self.assertEqual(res3, {5: "1", 21: "1"})
+            self.assertEqual(grbl.sent_commands, ["$$", "$5=1"])
+
+    def test_query_status_and_move_relative_raise_alarm_without_g90_timeout(self) -> None:
+        class AlarmSerial:
+            is_open = True
+
+            def __init__(self, responses: list[bytes]) -> None:
+                self.written: list[bytes] = []
+                self._responses = list(responses)
+
+            def write(self, data: bytes) -> int:
+                self.written.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return self._responses.pop(0) if self._responses else b""
+
+        cfg = GantryConfig()
+        grbl_q = GrblController(cfg.grbl, cfg.workspace)
+        grbl_q._serial = AlarmSerial([b"ALARM:1\n"])
+        with self.assertRaises(GrblAlarmError) as ctx_q:
+            grbl_q.query_status()
+        self.assertEqual(ctx_q.exception.alarm_code, 1)
+
+        grbl_m = GrblController(cfg.grbl, cfg.workspace)
+        alarm_serial = AlarmSerial([b"ok\n", b"ALARM:1\n"])
+        grbl_m._serial = alarm_serial
+        with self.assertRaises(GrblAlarmError) as ctx_m:
+            grbl_m.move_relative(dx=1.0, wait=False)
+        self.assertEqual(ctx_m.exception.alarm_code, 1)
+        # G91 + G1 sent; G90 must NOT be sent after ALARM:1
+        self.assertEqual(alarm_serial.written, [b"G91\n", b"G1 X1.000 F600.0\n"])
+
+    def test_jog_session_pos_limits_and_alarm_blocking(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.active_limit_pins.add("X")
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            keep, pos_out = session.process_line("pos")
+            self.assertTrue(keep)
+            self.assertIn("Limits: TRIGGERED [X (D10)]", pos_out)
+
+            keep, lim_out = session.process_line("limits")
+            self.assertTrue(keep)
+            self.assertIn("X (D10): TRIGGERED (LOW)", lim_out)
+            self.assertIn("Y (D11): CLEAR (HIGH)", lim_out)
+            self.assertIn("Z (D12): CLEAR (HIGH)", lim_out)
+
+            # In Alarm state -> jog blocked
+            grbl.state = "Alarm"
+            grbl.sent_commands.clear()
+            keep, alarm_msg = session.process_line("+y")
+            self.assertTrue(keep)
+            self.assertIn("BLOCKED: GRBL is in Alarm state", alarm_msg)
+            self.assertEqual(grbl.sent_commands, [])
+
+    def test_jog_session_hard_limit_trip_blocks_same_dir_and_allows_backoff_and_release(self) -> None:
+        class TripOnMoveMock(MockGrblController):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.trip_next_alarm = False
+
+            def send_command(self, command: str, timeout_s=None) -> str:
+                res = super().send_command(command, timeout_s=timeout_s)
+                if self.trip_next_alarm and command.strip().startswith("G1 "):
+                    self.trip_next_alarm = False
+                    self.state = "Alarm"
+                    raise GrblAlarmError("ALARM:1", alarm_code=1, raw_line="ALARM:1")
+                return res
+
+        cfg = GantryConfig()
+        grbl = TripOnMoveMock(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            # Simulate hitting +X limit switch mid-move (X starts clear, triggers during G1)
+            grbl.trip_next_alarm = True
+            orig_send_for_trip = grbl.send_command
+
+            def trip_on_g1(command: str, timeout_s=None) -> str:
+                if grbl.trip_next_alarm and command.strip().startswith("G1 "):
+                    grbl.active_limit_pins.add("X")
+                return orig_send_for_trip(command, timeout_s=timeout_s)
+
+            grbl.send_command = trip_on_g1  # type: ignore[method-assign]
+            _, msg_trip = session.process_line("+x")
+            grbl.send_command = orig_send_for_trip  # type: ignore[method-assign]
+            self.assertIn("HARD LIMIT TRIGGERED (ALARM:1)", msg_trip)
+            self.assertEqual(grbl.soft_reset_count, 1)
+            self.assertEqual(grbl.state, "Alarm")
+
+            # Unlock ($X) restores modal state
+            grbl.sent_commands.clear()
+            _, msg_unlock = session.process_line("unlock")
+            self.assertIn("GRBL unlocked ($X)", msg_unlock)
+            self.assertEqual(grbl.sent_commands, ["$X", "G21", "G90", "G94"])
+
+            # Further +X move must be blocked while X switch is triggered
+            grbl.sent_commands.clear()
+            _, msg_blocked = session.process_line("+x")
+            self.assertIn("BLOCKED: X limit switch (D10) is TRIGGERED on the + side", msg_blocked)
+            self.assertEqual(grbl.sent_commands, [])
+
+            # Backing off in -X direction is allowed; simulate rising-edge release ALARM:1
+            grbl.trip_next_alarm = True
+            original_send = grbl.send_command
+
+            def clear_on_g1(command: str, timeout_s=None) -> str:
+                if command.strip().startswith("G1 "):
+                    grbl.active_limit_pins.clear()
+                return original_send(command, timeout_s=timeout_s)
+
+            grbl.send_command = clear_on_g1  # type: ignore[method-assign]
+            _, msg_disengaged = session.process_line("-x")
+            self.assertIn("disengaged", msg_disengaged)
+            self.assertIn("Limits: CLEAR", msg_disengaged)
+            self.assertNotIn("x", session._blocked_dir)
+
+    def test_unknown_side_blocks_normal_jog_and_validates_backoff(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.active_limit_pins.add("Y")
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            grbl.sent_commands.clear()
+            _, msg_block = session.process_line("+y")
+            self.assertIn("switch side is unknown", msg_block)
+            self.assertEqual(grbl.sent_commands, [])
+
+            with self.assertRaises(ValueError):
+                session.process_line("backoff y 15")
+
+            # Safe backoff <= 10 mm is permitted
+            _, msg_backoff = session.process_line("backoff y 2")
+            self.assertIn("Moved Y by +2.000 mm", msg_backoff)
+
+    def test_parse_limit_sides_and_reset_command(self) -> None:
+        sides = parse_limit_sides("x:-,y:-,z:+")
+        self.assertEqual(sides, {"x": -1, "y": -1, "z": 1})
+        with self.assertRaises(ValueError):
+            parse_limit_sides("w:-")
+        with self.assertRaises(ValueError):
+            parse_limit_sides("x:*")
+
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.active_limit_pins.add("Z")
+            session = AxisJogSession(cfg, grbl, step_mm=1.0, limit_sides=sides)
+
+            grbl.sent_commands.clear()
+            _, blocked_z = session.process_line("+z")
+            self.assertIn("BLOCKED: Z limit switch (D12) is TRIGGERED on the + side", blocked_z)
+            self.assertEqual(grbl.sent_commands, [])
+
+            # -Z moves away from + side switch
+            _, ok_z = session.process_line("-z")
+            self.assertIn("Moved Z by -1.000 mm", ok_z)
+
+            # reset sends Ctrl-X
+            _, reset_msg = session.process_line("reset")
+            self.assertIn("Sent GRBL soft reset (Ctrl-X)", reset_msg)
+            self.assertIn("<CTRL-X>", grbl.sent_commands)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,11 @@
 """Interactive axis jog and position check script for the 3-axis GRBL gantry.
 
 Allows adding or subtracting 1 mm (configurable) on X, Y, or Z and reading the
-live GRBL position to verify:
-  1. Each axis starts at the expected origin/position.
+live GRBL position and limit-switch states (Arduino Mega pins D10=X, D11=Y, D12=Z
+per ``grbl-Mega-1.1f.20170802/grbl/cpu_map.h`` ``CPU_MAP_2560_INITIAL``) to verify:
+  1. Each axis starts at the expected origin/position and sensors trigger cleanly.
   2. Moving in the positive direction (+X, +Y, +Z) goes toward the expected side.
+  3. The gantry does not drive past triggered hard-limit switches.
 """
 
 from __future__ import annotations
@@ -11,17 +13,28 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
 from config import GantryConfig
-from grbl_controller import BaseGrblController, GrblController, GrblError, MockGrblController
+from grbl_controller import (
+    BaseGrblController,
+    GrblAlarmError,
+    GrblController,
+    GrblError,
+    GrblStatus,
+    MockGrblController,
+)
 
+
+LIMIT_SWITCH_PINS: Dict[str, str] = {"x": "D10", "y": "D11", "z": "D12"}
+MAX_BACKOFF_STEP_MM: float = 10.0
 
 HELP_TEXT = """\
 Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
@@ -32,22 +45,56 @@ Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
   +z | z+ | z +1     Add 1 mm (or current step) to Z
   -z | z- | z -1     Subtract 1 mm (or current step) from Z
   <axis> <delta>     Move axis ('x', 'y', or 'z') by custom mm (e.g. 'x -1', 'z 2.5')
-  pos | p | ?        Read current GRBL state and (X, Y, Z) position
+  pos | p | ?        Read current GRBL state, (X, Y, Z) position, and limit pins
+  limits | lim       Show live X (D10), Y (D11), Z (D12) limit-switch states
+  watch              Poll and print limit-switch transitions live until Ctrl-C
+  backoff <ax> <mm>  Carefully jog off a triggered switch when side is unknown (<= 10 mm)
   step <mm>          Change default step size for +x/-x/+y/-y/+z/-z (default: 1.0 mm)
   zero               Set current physical position as work origin (G92 X0 Y0 Z0)
   home               Run GRBL homing cycle ($H)
-  unlock             Unlock GRBL alarm lock ($X)
+  unlock             Unlock GRBL alarm lock ($X) and restore modal state
+  reset              Send GRBL soft reset (Ctrl-X) without losing Alarm safety lock
   settings | $$      Print current GRBL EEPROM settings ($$)
   help               Show this help message
   quit | exit | q    Close GRBL connection and exit
 
+Limit switches (CPU_MAP_2560_INITIAL):
+  X -> D10, Y -> D11, Z -> D12 (SN04-N NPN-NO active-LOW: $5=0, hard limits $21=1).
 Tip: If an axis moves in the opposite direction of +1 mm, invert its direction in GRBL
      using the $3 direction-invert bitmask (bit 0 = X [+1], bit 1 = Y [+2], bit 2 = Z [+4]).
 """
 
 
+def parse_limit_sides(spec: Optional[str]) -> Dict[str, int]:
+    """Parse ``'x:-,y:-,z:+'`` into ``{'x': -1, 'y': -1, 'z': 1}``."""
+    if spec is None or not spec.strip():
+        return {}
+    sides: Dict[str, int] = {}
+    for entry in spec.split(","):
+        cleaned = entry.strip().lower()
+        if not cleaned:
+            continue
+        if ":" not in cleaned:
+            raise ValueError(
+                f"Invalid --limit-side entry {entry!r}; expected format like 'x:-,y:-,z:+'."
+            )
+        axis, sign = cleaned.split(":", 1)
+        axis = axis.strip()
+        sign = sign.strip()
+        if axis not in LIMIT_SWITCH_PINS:
+            raise ValueError(
+                f"Invalid axis {axis!r} in --limit-side; expected one of x, y, z."
+            )
+        if sign not in ("+", "-"):
+            raise ValueError(
+                f"Invalid sign {sign!r} for axis {axis!r} in --limit-side; expected '+' or '-'."
+            )
+        sides[axis] = 1 if sign == "+" else -1
+    return sides
+
+
 class AxisJogSession:
-    """Interactive command processor for +/-1 mm axis jogging and live position reads."""
+    """Interactive command processor for +/-1 mm axis jogging, limit checks, and position reads."""
 
     def __init__(
         self,
@@ -56,6 +103,8 @@ class AxisJogSession:
         step_mm: float = 1.0,
         feed_rate_mm_min: Optional[float] = None,
         enforce_bounds: bool = False,
+        limit_sides: Optional[Dict[str, int]] = None,
+        invert_limits: bool = False,
     ) -> None:
         if step_mm <= 0:
             raise ValueError("step_mm must be positive.")
@@ -68,9 +117,32 @@ class AxisJogSession:
             else float(feed_rate_mm_min)
         )
         self.enforce_bounds = enforce_bounds
+        self.invert_limits = bool(invert_limits)
+        self._configured_limit_sides: Dict[str, int] = dict(limit_sides or {})
+        self._blocked_dir: Dict[str, int] = {}
 
-    def format_position(self) -> str:
-        state, pos, label = self.grbl.get_status()
+    def _effective_blocked_dir(self, axis: str) -> Optional[int]:
+        if axis in self._blocked_dir:
+            return self._blocked_dir[axis]
+        return self._configured_limit_sides.get(axis)
+
+    def _sync_blocked_dirs(self, status: GrblStatus) -> None:
+        active = set(status.limit_pins)
+        for axis in list(self._blocked_dir):
+            if axis.upper() not in active:
+                del self._blocked_dir[axis]
+
+    def _format_limit_summary(self, status: GrblStatus) -> str:
+        active = status.limit_pins
+        if not active:
+            return "Limits: CLEAR"
+        labels = [f"{ax} ({LIMIT_SWITCH_PINS[ax.lower()]})" for ax in active]
+        return f"Limits: TRIGGERED [{', '.join(labels)}]"
+
+    def format_position(self, status: Optional[GrblStatus] = None) -> str:
+        current = status or self.grbl.get_detailed_status()
+        assert current.position is not None
+        pos = current.position
         ws = self.config.workspace
         bound_note = ""
         if not ws.contains(pos):
@@ -79,23 +151,133 @@ class AxisJogSession:
                 f"0..{ws.y_max:.0f} x 0..{ws.z_max:.0f} mm]"
             )
         return (
-            f"State={state} | {label}: "
-            f"X={pos.x:.3f} mm, Y={pos.y:.3f} mm, Z={pos.z:.3f} mm{bound_note}"
+            f"State={current.state} | {current.coord_label}: "
+            f"X={pos.x:.3f} mm, Y={pos.y:.3f} mm, Z={pos.z:.3f} mm{bound_note} | "
+            f"{self._format_limit_summary(current)}"
         )
 
-    def _jog_axis(self, axis: str, delta: float) -> str:
+    def format_limits(self, status: Optional[GrblStatus] = None) -> str:
+        current = status or self.grbl.get_detailed_status()
+        triggered_level = "HIGH" if self.invert_limits else "LOW"
+        clear_level = "LOW" if self.invert_limits else "HIGH"
+        active = set(current.limit_pins)
+        lines = [f"State={current.state} | Limit switches ($5={int(self.invert_limits)}):"]
+        for axis, pin in LIMIT_SWITCH_PINS.items():
+            is_triggered = axis.upper() in active
+            state_label = (
+                f"TRIGGERED ({triggered_level})"
+                if is_triggered
+                else f"CLEAR ({clear_level})"
+            )
+            side = self._effective_blocked_dir(axis)
+            side_note = (
+                f" [limit on {'+' if side > 0 else '-'} side]"
+                if side is not None
+                else ""
+            )
+            lines.append(f"  {axis.upper()} ({pin}): {state_label}{side_note}")
+        return "\n".join(lines)
+
+    def watch_limits(
+        self, poll_interval_s: float = 0.15, max_polls: Optional[int] = None
+    ) -> str:
+        print("Watching limit switches (X=D10, Y=D11, Z=D12). Press Ctrl-C to stop...")
+        last_key: Optional[Tuple[str, Tuple[str, ...]]] = None
+        polls = 0
+        try:
+            while max_polls is None or polls < max_polls:
+                status = self.grbl.get_detailed_status()
+                key = (status.state, status.limit_pins)
+                if key != last_key:
+                    print(self.format_limits(status))
+                    last_key = key
+                polls += 1
+                if max_polls is not None and polls >= max_polls:
+                    break
+                time.sleep(poll_interval_s)
+        except KeyboardInterrupt:
+            print()
+        return "Stopped watching limit switches."
+
+    def _jog_axis(
+        self,
+        axis: str,
+        delta: float,
+        *,
+        allow_unknown_backoff: bool = False,
+    ) -> str:
+        status = self.grbl.get_detailed_status()
+        self._sync_blocked_dirs(status)
+
+        if status.state == "Alarm":
+            return (
+                f"BLOCKED: GRBL is in Alarm state ({self._format_limit_summary(status)}). "
+                "Verify the carriage is safe, run 'unlock' (or 'home'), or 'reset' first."
+            )
+
+        was_triggered = axis.upper() in status.limit_pins
+        if was_triggered:
+            move_dir = 1 if delta > 0 else -1
+            blocked = self._effective_blocked_dir(axis)
+            pin = LIMIT_SWITCH_PINS[axis]
+            if blocked is not None:
+                if move_dir == blocked:
+                    safe_sign = "-" if blocked > 0 else "+"
+                    return (
+                        f"BLOCKED: {axis.upper()} limit switch ({pin}) is TRIGGERED on the "
+                        f"{'+' if blocked > 0 else '-'} side. Refusing to move further in that "
+                        f"direction; jog '{safe_sign}{axis}' (or '{axis} {safe_sign}1') to back off."
+                    )
+            elif not allow_unknown_backoff:
+                return (
+                    f"BLOCKED: {axis.upper()} limit switch ({pin}) is TRIGGERED and the "
+                    "switch side is unknown, so GRBL cannot tell which direction moves away. "
+                    f"Physically clear the switch or use 'backoff {axis} <+/-mm>' "
+                    f"(max {MAX_BACKOFF_STEP_MM:.0f} mm) in the away direction."
+                )
+
         dx = delta if axis == "x" else 0.0
         dy = delta if axis == "y" else 0.0
         dz = delta if axis == "z" else 0.0
-        cmd = self.grbl.move_relative(
-            dx=dx,
-            dy=dy,
-            dz=dz,
-            feed_rate=self.feed_rate_mm_min,
-            wait=True,
-            enforce_bounds=self.enforce_bounds,
-        )
-        return f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd})\n{self.format_position()}"
+        try:
+            cmd = self.grbl.move_relative(
+                dx=dx,
+                dy=dy,
+                dz=dz,
+                feed_rate=self.feed_rate_mm_min,
+                wait=True,
+                enforce_bounds=self.enforce_bounds,
+            )
+        except GrblAlarmError as exc:
+            if exc.alarm_code != 1:
+                raise
+            # ALARM:1 halts GRBL until Ctrl-X soft reset; reset keeps Alarm lock active.
+            self.grbl.soft_reset()
+            post_status = self.grbl.get_detailed_status()
+            self._sync_blocked_dirs(post_status)
+            pin = LIMIT_SWITCH_PINS[axis]
+            if was_triggered and axis.upper() not in post_status.limit_pins:
+                self._blocked_dir.pop(axis, None)
+                return (
+                    f"Limit switch {axis.upper()} ({pin}) disengaged (release ALARM:1 cleared "
+                    f"via soft reset). Switch is now CLEAR; run 'unlock' to resume normal jogging.\n"
+                    f"{self.format_position(post_status)}"
+                )
+
+            tripped_dir = 1 if delta > 0 else -1
+            self._blocked_dir[axis] = tripped_dir
+            safe_sign = "-" if tripped_dir > 0 else "+"
+            return (
+                f"HARD LIMIT TRIGGERED (ALARM:1) while moving {axis.upper()} by {delta:+.3f} mm "
+                f"({pin})! Motors halted and GRBL soft-reset to Alarm lock. Further "
+                f"{'+' if tripped_dir > 0 else '-'}{axis.upper()} moves are blocked until cleared.\n"
+                f"Next: run 'unlock' then jog '{safe_sign}{axis}' to move off the switch.\n"
+                f"{self.format_position(post_status)}"
+            )
+
+        post_status = self.grbl.get_detailed_status()
+        self._sync_blocked_dirs(post_status)
+        return f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd})\n{self.format_position(post_status)}"
 
     def process_line(self, raw_line: str) -> Tuple[bool, str]:
         """Execute one jog command. Returns ``(keep_running, output_message)``."""
@@ -115,6 +297,16 @@ class AxisJogSession:
         if cmd in ("pos", "p", "?"):
             return True, self.format_position()
 
+        if cmd in ("limits", "lim", "switches"):
+            return True, self.format_limits()
+
+        if cmd == "watch":
+            return True, self.watch_limits()
+
+        if cmd == "reset":
+            self.grbl.soft_reset()
+            return True, f"Sent GRBL soft reset (Ctrl-X).\n{self.format_position()}"
+
         if cmd == "zero":
             self.grbl.set_work_origin_here()
             return True, f"Work origin set to (0, 0, 0) via G92.\n{self.format_position()}"
@@ -122,11 +314,14 @@ class AxisJogSession:
         if cmd == "home":
             self.grbl.send_command("$H", timeout_s=self.config.grbl.idle_timeout_s)
             self.grbl.wait_for_idle()
+            self.grbl.ensure_modal_state()
+            self._blocked_dir.clear()
             return True, f"Homing complete.\n{self.format_position()}"
 
         if cmd == "unlock":
             self.grbl.send_command("$X")
-            return True, f"GRBL unlocked ($X).\n{self.format_position()}"
+            self.grbl.ensure_modal_state()
+            return True, f"GRBL unlocked ($X) and modal state restored.\n{self.format_position()}"
 
         if cmd in ("settings", "$$"):
             self.grbl.send_command("$$")
@@ -140,6 +335,19 @@ class AxisJogSession:
                 raise ValueError("Step size must be greater than 0 mm.")
             self.step_mm = new_step
             return True, f"Default jog step set to {self.step_mm:.3f} mm."
+
+        if cmd == "backoff":
+            if len(tokens) != 3 or tokens[1].lower() not in ("x", "y", "z"):
+                return True, f"Usage: backoff <x|y|z> <delta_mm> (max +/-{MAX_BACKOFF_STEP_MM:.0f} mm)"
+            axis = tokens[1].lower()
+            delta = float(tokens[2])
+            if delta == 0.0:
+                return True, "Delta is 0 mm; no move sent."
+            if abs(delta) > MAX_BACKOFF_STEP_MM:
+                raise ValueError(
+                    f"Backoff step {delta:+.3f} mm exceeds max safe backoff ({MAX_BACKOFF_STEP_MM:.1f} mm)."
+                )
+            return True, self._jog_axis(axis, delta, allow_unknown_backoff=True)
 
         # Shorthand +/-1 mm (or current step_mm): +x, x+, -x, x-, +y, y+, -y, y-, +z, z+, -z, z-
         shorthand_map = {
@@ -188,6 +396,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Block relative moves that would leave the 200 x 300 x 100 mm workspace",
     )
+    parser.add_argument(
+        "--no-hard-limits",
+        action="store_true",
+        help="Skip auto-enabling GRBL hard limits ($21=1) and pin polarity ($5=0) on startup",
+    )
+    parser.add_argument(
+        "--invert-limits",
+        action="store_true",
+        help="Set GRBL $5=1 for NC/active-HIGH limit switches (default: $5=0 for SN04-N NPN-NO active-LOW)",
+    )
+    parser.add_argument(
+        "--limit-side",
+        default=None,
+        help="Optional switch side per axis, e.g. 'x:-,y:-,z:+' (blocks moving into a triggered switch)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Simulate jogs without opening serial hardware")
     parser.add_argument("--home", action="store_true", help="Run GRBL homing cycle ($H) on startup")
     parser.add_argument("--unlock", action="store_true", help="Send GRBL alarm unlock ($X) on startup")
@@ -202,6 +425,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    limit_sides = parse_limit_sides(args.limit_side)
+
     base = GantryConfig()
     config = replace(
         base,
@@ -215,17 +440,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     with grbl:
-        grbl.initialize(home=args.home, unlock=args.unlock)
+        try:
+            grbl.initialize(home=args.home, unlock=args.unlock, allow_alarm=True)
+        except GrblAlarmError:
+            grbl.soft_reset()
+            grbl.initialize(home=args.home, unlock=args.unlock, allow_alarm=True)
+
+        limit_cfg: Optional[Dict[int, str]] = None
+        if not args.no_hard_limits:
+            try:
+                limit_cfg = grbl.configure_hard_limits(
+                    enable=True,
+                    invert_pins=args.invert_limits,
+                )
+            except GrblAlarmError:
+                grbl.soft_reset()
+                limit_cfg = grbl.configure_hard_limits(
+                    enable=True,
+                    invert_pins=args.invert_limits,
+                )
+
         session = AxisJogSession(
             config=config,
             grbl=grbl,
             step_mm=args.step,
             feed_rate_mm_min=args.feed,
             enforce_bounds=args.enforce_bounds,
+            limit_sides=limit_sides,
+            invert_limits=args.invert_limits,
         )
 
         print("\n=== Gantry Axis Jog & Direction Test (+/-1 mm) ===")
+        print("Limit Pins  : X=D10, Y=D11, Z=D12 (CPU_MAP_2560_INITIAL)")
+        if limit_cfg is not None:
+            print(f"GRBL Limits : $5={limit_cfg[5]} (invert), $21={limit_cfg[21]} (hard limits)")
+        else:
+            print("GRBL Limits : unchanged (--no-hard-limits)")
         print(HELP_TEXT)
+        print(session.format_limits())
         print(f"Initial -> {session.format_position()}\n")
 
         while True:
