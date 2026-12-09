@@ -571,21 +571,75 @@ class GrblController(BaseGrblController):
         assert detailed.position is not None
         return detailed.state, detailed.position, detailed.coord_label
 
-    def soft_reset(self, wait_s: float = 0.5) -> List[str]:
-        """Send GRBL real-time Ctrl-X (0x18) soft reset and drain startup messages."""
+    def soft_reset(self, wait_s: float = 0.6, timeout_s: float = 3.5) -> List[str]:
+        """Send GRBL real-time Ctrl-X (0x18) soft reset and wait for the startup banner.
+
+        GRBL blocks inside ``delay_ms(500)`` after printing ``ALARM:...`` and then
+        clears ``EXEC_RESET`` before entering its reset-wait loop, so an early
+        ``0x18`` is discarded. Waiting ``wait_s`` and retrying until ``Grbl ...``
+        appears guarantees GRBL exits the ``[MSG:Reset to continue]`` halt loop.
+        """
         if self._serial is None or not self._serial.is_open:
             raise GrblError("Serial connection to GRBL is not open.")
         self.logger.warning("Sending GRBL soft reset (Ctrl-X / 0x18)...")
-        self._serial.write(b"\x18")
-        self._serial.flush()
-        time.sleep(wait_s)
+
+        if wait_s > 0:
+            time.sleep(wait_s)
+
         lines: List[str] = []
-        while self._serial.in_waiting > 0:
-            line = self._serial.readline().decode("utf-8", errors="replace").strip()
+        while getattr(self._serial, "in_waiting", 0) > 0:
+            raw = self._serial.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
             if line:
                 self.logger.info("GRBL reset: %s", line)
                 lines.append(line)
-        self._serial.reset_input_buffer()
+
+        deadline = time.monotonic() + timeout_s
+        banner_seen = False
+        while time.monotonic() < deadline and not banner_seen:
+            self._serial.write(b"\x18")
+            self._serial.flush()
+            attempt_deadline = min(deadline, time.monotonic() + 0.8)
+            while time.monotonic() < attempt_deadline:
+                raw = self._serial.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self.logger.info("GRBL reset: %s", line)
+                lines.append(line)
+                if line.lower().startswith("grbl "):
+                    banner_seen = True
+                    break
+                if "reset to continue" in line.lower():
+                    # GRBL just finished its 500ms alarm delay and cleared EXEC_RESET;
+                    # retry Ctrl-X immediately so the next 0x18 exits the halt loop.
+                    if wait_s > 0:
+                        time.sleep(0.05)
+                    break
+
+        if not banner_seen:
+            raise GrblError(
+                "Timed out waiting for GRBL startup banner after soft reset (Ctrl-X)."
+            )
+
+        if wait_s > 0:
+            time.sleep(min(0.1, wait_s))
+        while getattr(self._serial, "in_waiting", 0) > 0:
+            raw = self._serial.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                self.logger.info("GRBL reset: %s", line)
+                lines.append(line)
+
+        reset_buf = getattr(self._serial, "reset_input_buffer", None)
+        if callable(reset_buf):
+            reset_buf()
         return lines
 
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:

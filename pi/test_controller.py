@@ -640,6 +640,75 @@ class TestLimitSwitchSupport(unittest.TestCase):
             self.assertIn("Sent GRBL soft reset (Ctrl-X)", reset_msg)
             self.assertIn("<CTRL-X>", grbl.sent_commands)
 
+    def test_soft_reset_retries_after_reset_to_continue_and_waits_for_grbl_banner(self) -> None:
+        class ResetRaceSerial:
+            is_open = True
+
+            def __init__(self) -> None:
+                self.written: list[bytes] = []
+                self._queue: list[bytes] = []
+                self._resets = 0
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._queue)
+
+            def write(self, data: bytes) -> int:
+                self.written.append(data)
+                if data == b"\x18":
+                    self._resets += 1
+                    if self._resets == 1:
+                        # Simulate GRBL finishing delay_ms(500) and clearing EXEC_RESET
+                        self._queue.append(b"[MSG:Reset to continue]\n")
+                    else:
+                        self._queue.extend([
+                            b"\r\n",
+                            b"Grbl 1.1f ['$' for help]\n",
+                            b"[MSG:Check Limits]\n",
+                            b"[MSG:'$H'|'$X' to unlock]\n",
+                        ])
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return self._queue.pop(0) if self._queue else b""
+
+            def reset_input_buffer(self) -> None:
+                self._queue.clear()
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        fake = ResetRaceSerial()
+        grbl._serial = fake
+
+        lines = grbl.soft_reset(wait_s=0.0, timeout_s=0.5)
+        self.assertEqual(fake.written, [b"\x18", b"\x18"])
+        self.assertTrue(any(line.startswith("Grbl 1.1f") for line in lines))
+        self.assertIn("[MSG:'$H'|'$X' to unlock]", lines)
+
+    def test_soft_reset_raises_if_banner_never_arrives(self) -> None:
+        class SilentSerial:
+            is_open = True
+            in_waiting = 0
+
+            def write(self, data: bytes) -> int:
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return b""
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        grbl._serial = SilentSerial()
+
+        with self.assertRaises(GrblError):
+            grbl.soft_reset(wait_s=0.0, timeout_s=0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
