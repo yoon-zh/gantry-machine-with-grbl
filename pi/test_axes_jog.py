@@ -105,6 +105,7 @@ class AxisJogSession:
         enforce_bounds: bool = False,
         limit_sides: Optional[Dict[str, int]] = None,
         invert_limits: bool = False,
+        manage_hard_limits: bool = True,
     ) -> None:
         if step_mm <= 0:
             raise ValueError("step_mm must be positive.")
@@ -118,6 +119,7 @@ class AxisJogSession:
         )
         self.enforce_bounds = enforce_bounds
         self.invert_limits = bool(invert_limits)
+        self.manage_hard_limits = bool(manage_hard_limits)
         self._configured_limit_sides: Dict[str, int] = dict(limit_sides or {})
         self._blocked_dir: Dict[str, int] = {}
 
@@ -212,7 +214,8 @@ class AxisJogSession:
         if status.state == "Alarm":
             return (
                 f"BLOCKED: GRBL is in Alarm state ({self._format_limit_summary(status)}). "
-                "Verify the carriage is safe, run 'unlock' (or 'home'), or 'reset' first."
+                "Use 'backoff <x|y|z> <+/-mm>' to move off a triggered switch, or run "
+                "'unlock' (or 'home') / 'reset' first."
             )
 
         was_triggered = axis.upper() in status.limit_pins
@@ -271,13 +274,75 @@ class AxisJogSession:
                 f"HARD LIMIT TRIGGERED (ALARM:1) while moving {axis.upper()} by {delta:+.3f} mm "
                 f"({pin})! Motors halted and GRBL soft-reset to Alarm lock. Further "
                 f"{'+' if tripped_dir > 0 else '-'}{axis.upper()} moves are blocked until cleared.\n"
-                f"Next: run 'unlock' then jog '{safe_sign}{axis}' to move off the switch.\n"
+                f"Next: run 'backoff {axis} {safe_sign}5' (or 'unlock' then '{safe_sign}{axis}') to move off the switch.\n"
                 f"{self.format_position(post_status)}"
             )
 
         post_status = self.grbl.get_detailed_status()
         self._sync_blocked_dirs(post_status)
         return f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd})\n{self.format_position(post_status)}"
+
+    def _execute_backoff(self, axis: str, delta: float) -> str:
+        """Perform a bounded backoff move off a triggered limit switch, even from Alarm."""
+        try:
+            status = self.grbl.get_detailed_status()
+        except GrblAlarmError:
+            self.grbl.soft_reset()
+            status = self.grbl.get_detailed_status()
+        self._sync_blocked_dirs(status)
+
+        move_dir = 1 if delta > 0 else -1
+        blocked = self._effective_blocked_dir(axis)
+        pin = LIMIT_SWITCH_PINS[axis]
+        if blocked is not None and move_dir == blocked:
+            safe_sign = "-" if blocked > 0 else "+"
+            return (
+                f"BLOCKED: {axis.upper()} limit switch ({pin}) is on the "
+                f"{'+' if blocked > 0 else '-'} side. Refusing to move further in that "
+                f"direction; run 'backoff {axis} {safe_sign}{abs(delta):g}' instead."
+            )
+
+        dx = delta if axis == "x" else 0.0
+        dy = delta if axis == "y" else 0.0
+        dz = delta if axis == "z" else 0.0
+
+        # Temporarily disarm $21 during bounded backoff so switch chatter or the
+        # LOW->HIGH disengage edge does not re-trip ALARM:1 mid-move.
+        if self.manage_hard_limits:
+            self.grbl.send_command("$21=0")
+        try:
+            if status.state == "Alarm":
+                self.grbl.send_command("$X")
+            self.grbl.ensure_modal_state()
+            cmd = self.grbl.move_relative(
+                dx=dx,
+                dy=dy,
+                dz=dz,
+                feed_rate=self.feed_rate_mm_min,
+                wait=True,
+                enforce_bounds=self.enforce_bounds,
+            )
+        finally:
+            if self.manage_hard_limits:
+                try:
+                    self.grbl.send_command("$21=1")
+                except GrblAlarmError:
+                    self.grbl.soft_reset()
+
+        post_status = self.grbl.get_detailed_status()
+        self._sync_blocked_dirs(post_status)
+        if axis.upper() not in post_status.limit_pins:
+            armed_note = ", $21=1 armed" if self.manage_hard_limits else ""
+            return (
+                f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd}) "
+                f"[backoff complete: {axis.upper()} ({pin}) CLEAR{armed_note}]\n"
+                f"{self.format_position(post_status)}"
+            )
+        return (
+            f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd}) "
+            f"[WARNING: {axis.upper()} ({pin}) is STILL TRIGGERED — verify direction before backing off further]\n"
+            f"{self.format_position(post_status)}"
+        )
 
     def process_line(self, raw_line: str) -> Tuple[bool, str]:
         """Execute one jog command. Returns ``(keep_running, output_message)``."""
@@ -319,8 +384,16 @@ class AxisJogSession:
             return True, f"Homing complete.\n{self.format_position()}"
 
         if cmd == "unlock":
-            self.grbl.send_command("$X")
-            self.grbl.ensure_modal_state()
+            try:
+                self.grbl.send_command("$X")
+                self.grbl.ensure_modal_state()
+            except GrblAlarmError as exc:
+                self.grbl.soft_reset()
+                return True, (
+                    f"GRBL re-triggered alarm during unlock ({exc}). "
+                    "Use 'backoff <x|y|z> <+/-mm>' directly from Alarm state to move off the switch.\n"
+                    f"{self.format_position()}"
+                )
             return True, f"GRBL unlocked ($X) and modal state restored.\n{self.format_position()}"
 
         if cmd in ("settings", "$$"):
@@ -347,7 +420,7 @@ class AxisJogSession:
                 raise ValueError(
                     f"Backoff step {delta:+.3f} mm exceeds max safe backoff ({MAX_BACKOFF_STEP_MM:.1f} mm)."
                 )
-            return True, self._jog_axis(axis, delta, allow_unknown_backoff=True)
+            return True, self._execute_backoff(axis, delta)
 
         # Shorthand +/-1 mm (or current step_mm): +x, x+, -x, x-, +y, y+, -y, y-, +z, z+, -z, z-
         shorthand_map = {
@@ -442,7 +515,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with grbl:
         try:
             grbl.initialize(home=args.home, unlock=args.unlock, allow_alarm=True)
-        except GrblAlarmError:
+        except (GrblAlarmError, GrblError):
             grbl.soft_reset()
             grbl.initialize(home=args.home, unlock=args.unlock, allow_alarm=True)
 
@@ -453,7 +526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     enable=True,
                     invert_pins=args.invert_limits,
                 )
-            except GrblAlarmError:
+            except (GrblAlarmError, GrblError):
                 grbl.soft_reset()
                 limit_cfg = grbl.configure_hard_limits(
                     enable=True,
@@ -468,6 +541,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             enforce_bounds=args.enforce_bounds,
             limit_sides=limit_sides,
             invert_limits=args.invert_limits,
+            manage_hard_limits=not args.no_hard_limits,
         )
 
         print("\n=== Gantry Axis Jog & Direction Test (+/-1 mm) ===")
@@ -489,6 +563,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             try:
                 keep_running, message = session.process_line(line)
+            except GrblAlarmError as exc:
+                print(f"Alarm: {exc}")
+                try:
+                    grbl.soft_reset()
+                    print(
+                        "Auto-reset GRBL out of alarm halt into Alarm lock. "
+                        "Run 'backoff <x|y|z> <+/-mm>' or 'unlock' to continue."
+                    )
+                    print(session.format_position())
+                except GrblError as reset_exc:
+                    print(f"Warning: soft reset failed ({reset_exc}). Try 'reset'.")
+                continue
             except (ValueError, GrblError) as exc:
                 print(f"Error: {exc}")
                 continue

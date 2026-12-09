@@ -709,6 +709,95 @@ class TestLimitSwitchSupport(unittest.TestCase):
         with self.assertRaises(GrblError):
             grbl.soft_reset(wait_s=0.0, timeout_s=0.05)
 
+    def test_drain_startup_messages_auto_resets_when_boot_emits_alarm1(self) -> None:
+        class BootAlarmSerial:
+            is_open = True
+
+            def __init__(self) -> None:
+                self.written: list[bytes] = []
+                self._queue: list[bytes] = [
+                    b"Grbl 1.1f ['$' for help]\r\n",
+                    b"[MSG:Check Limits]\r\n",
+                    b"[MSG:'$H'|'$X' to unlock]\r\n",
+                    b"ALARM:1\r\n",
+                    b"[MSG:Reset to continue]\r\n",
+                ]
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._queue)
+
+            def write(self, data: bytes) -> int:
+                self.written.append(data)
+                if data == b"\x18":
+                    self._queue.extend([
+                        b"Grbl 1.1f ['$' for help]\r\n",
+                        b"[MSG:Check Limits]\r\n",
+                        b"[MSG:'$H'|'$X' to unlock]\r\n",
+                    ])
+                elif data == b"?":
+                    self._queue.append(b"<Alarm|MPos:0.000,0.000,0.000|Pn:X>\r\n")
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return self._queue.pop(0) if self._queue else b""
+
+            def reset_input_buffer(self) -> None:
+                self._queue.clear()
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        fake = BootAlarmSerial()
+        grbl._serial = fake
+
+        startup_lines = grbl._drain_startup_messages()
+        self.assertIn("ALARM:1", startup_lines)
+        grbl.soft_reset(wait_s=0.0, timeout_s=0.5)
+        self.assertIn(b"\x18", fake.written)
+        status = grbl.get_detailed_status()
+        self.assertEqual(status.state, "Alarm")
+        self.assertEqual(status.limit_pins, ("X",))
+
+    def test_backoff_works_directly_from_alarm_state_and_rearms_hard_limits(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            grbl.state = "Alarm"
+            grbl.active_limit_pins.add("X")
+
+            orig_send = grbl.send_command
+
+            def clear_x_on_backoff(command: str, timeout_s=None) -> str:
+                res = orig_send(command, timeout_s=timeout_s)
+                if command.strip() == "G1 X-5.000 F600.0":
+                    grbl.active_limit_pins.clear()
+                return res
+
+            grbl.send_command = clear_x_on_backoff  # type: ignore[method-assign]
+
+            session = AxisJogSession(cfg, grbl, step_mm=1.0, limit_sides={"x": 1})
+
+            # Moving into the + side via backoff is refused
+            grbl.sent_commands.clear()
+            _, blocked_msg = session.process_line("backoff x 5")
+            self.assertIn("BLOCKED: X limit switch (D10) is on the + side", blocked_msg)
+            self.assertEqual(grbl.sent_commands, [])
+
+            # Backing off in -X directly from Alarm succeeds in one command and re-arms $21=1
+            _, ok_msg = session.process_line("backoff x -5")
+            self.assertIn("backoff complete: X (D10) CLEAR, $21=1 armed", ok_msg)
+            self.assertEqual(grbl.settings[21], "1")
+            self.assertEqual(grbl.state, "Idle")
+            self.assertEqual(
+                grbl.sent_commands,
+                ["$21=0", "$X", "G21", "G90", "G94", "G91", "G1 X-5.000 F600.0", "G90", "$21=1"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

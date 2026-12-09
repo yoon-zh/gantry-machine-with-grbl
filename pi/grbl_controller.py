@@ -445,16 +445,29 @@ class GrblController(BaseGrblController):
         # Opening serial resets Arduino Mega; wait for GRBL boot banner
         time.sleep(self.grbl_config.boot_delay_s)
         self._serial.write(b"\r\n\r\n")
-        time.sleep(0.5)
-        self._drain_startup_messages()
+        self._serial.flush()
+        # Wait past GRBL's 500 ms report_alarm_message() delay in case boot triggers ALARM:1
+        time.sleep(0.6)
+        startup_lines = self._drain_startup_messages()
+        if any(
+            line.upper().startswith("ALARM:") or "reset to continue" in line.lower()
+            for line in startup_lines
+        ):
+            self.logger.warning(
+                "GRBL emitted an alarm during boot (e.g. limit switch active); sending soft reset (Ctrl-X)..."
+            )
+            self.soft_reset(wait_s=0.1)
 
-    def _drain_startup_messages(self) -> None:
+    def _drain_startup_messages(self) -> List[str]:
         assert self._serial is not None
+        lines: List[str] = []
         while self._serial.in_waiting > 0:
             line = self._serial.readline().decode("utf-8", errors="replace").strip()
             if line:
                 self.logger.info("GRBL startup: %s", line)
+                lines.append(line)
         self._serial.reset_input_buffer()
+        return lines
 
     def close(self) -> None:
         if self._serial is not None and self._serial.is_open:
