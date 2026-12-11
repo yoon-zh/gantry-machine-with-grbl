@@ -47,13 +47,15 @@ _WCO_FIELD_RE = re.compile(
     r"WCO:([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)"
 )
 _PIN_FIELD_RE = re.compile(r"Pn:([A-Za-z]+)")
+_ACC_FIELD_RE = re.compile(r"A:([A-Za-z]+)")
+_OVR_FIELD_RE = re.compile(r"Ov:.+")
 _SETTING_LINE_RE = re.compile(r"^\$(\d+)=(.+)$")
 _G1_AXIS_RE = re.compile(r"\b([XYZ])([-+]?\d+(?:\.\d+)?)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class GrblStatus:
-    """Parsed GRBL 1.1f real-time status report including pin states."""
+    """Parsed GRBL 1.1f real-time status report including pin and accessory states."""
 
     state: str
     position: Optional[Point3D]
@@ -61,15 +63,26 @@ class GrblStatus:
     pins: FrozenSet[str] = frozenset()
     wco: Optional[Point3D] = None
     raw_report: str = ""
+    accessories: FrozenSet[str] = frozenset()
+    has_override_report: bool = False
 
     @property
     def limit_pins(self) -> Tuple[str, ...]:
         """Return active limit-switch axes in canonical (X, Y, Z) order."""
         return tuple(axis for axis in ("X", "Y", "Z") if axis in self.pins)
 
+    @property
+    def flood_coolant(self) -> Optional[bool]:
+        """Hardware COOLANT_FLOOD (D8) state if included in this report, else None."""
+        if "F" in self.accessories:
+            return True
+        if self.has_override_report:
+            return False
+        return None
+
 
 def parse_grbl_status_full(report: str) -> GrblStatus:
-    """Parse a GRBL 1.1f '<State|MPos:x,y,z|Pn:XYZ|...>' status report."""
+    """Parse a GRBL 1.1f '<State|MPos:x,y,z|Pn:XYZ|Ov:...|A:F>' status report."""
     cleaned = report.strip()
     if not (cleaned.startswith("<") and cleaned.endswith(">")):
         raise GrblError(f"Malformed GRBL status report: {report!r}")
@@ -82,6 +95,8 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
     coord_label = ""
     pins: FrozenSet[str] = frozenset()
     wco: Optional[Point3D] = None
+    accessories: FrozenSet[str] = frozenset()
+    has_override_report = False
 
     for field in parts[1:]:
         if pos is None:
@@ -106,6 +121,14 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
         pin_match = _PIN_FIELD_RE.fullmatch(field)
         if pin_match:
             pins = frozenset(pin_match.group(1).upper())
+            continue
+        if _OVR_FIELD_RE.fullmatch(field):
+            has_override_report = True
+            continue
+        acc_match = _ACC_FIELD_RE.fullmatch(field)
+        if acc_match:
+            accessories = frozenset(acc_match.group(1).upper())
+            has_override_report = True
 
     return GrblStatus(
         state=state,
@@ -114,6 +137,8 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
         pins=pins,
         wco=wco,
         raw_report=cleaned,
+        accessories=accessories,
+        has_override_report=has_override_report,
     )
 
 
@@ -282,6 +307,8 @@ class BaseGrblController(ABC):
             pins=raw.pins,
             wco=raw.wco,
             raw_report=raw.raw_report,
+            accessories=raw.accessories,
+            has_override_report=raw.has_override_report,
         )
 
     def get_status(self) -> Tuple[str, Point3D, str]:
@@ -843,6 +870,8 @@ class MockGrblController(BaseGrblController):
         self.connected: bool = False
         self.state: str = "Idle"
         self.active_limit_pins: set[str] = set()
+        self.flood_coolant_enabled: bool = False
+        self.mist_coolant_enabled: bool = False
         self.settings: Dict[int, str] = {1: "25", 4: "0", 5: "0", 21: "0", 22: "0"}
         self.soft_reset_count: int = 0
         self.mock_switch_bounds: Optional[Dict[str, Tuple[float, float]]] = (
@@ -947,6 +976,8 @@ class MockGrblController(BaseGrblController):
                 )
                 self._notify_position()
                 self.state = "Alarm"
+                self.flood_coolant_enabled = False
+                self.mist_coolant_enabled = False
                 raise GrblAlarmError(
                     f"GRBL entered alarm state on '{command}': ALARM:1",
                     alarm_code=1,
@@ -981,6 +1012,13 @@ class MockGrblController(BaseGrblController):
                 self._modal_relative = True
             elif upper == "G90":
                 self._modal_relative = False
+            elif upper == "M8":
+                self.flood_coolant_enabled = True
+            elif upper == "M7":
+                self.mist_coolant_enabled = True
+            elif upper in ("M9", "M2", "M30"):
+                self.flood_coolant_enabled = False
+                self.mist_coolant_enabled = False
             elif upper.startswith("G92"):
                 self._last_wco = Point3D(
                     self._raw_mpos_x,
@@ -1011,6 +1049,8 @@ class MockGrblController(BaseGrblController):
         self.logger.warning("[DRY-RUN] GRBL soft reset (Ctrl-X)")
         self._modal_relative = False
         self._last_wco = Point3D(0.0, 0.0, 0.0)
+        self.flood_coolant_enabled = False
+        self.mist_coolant_enabled = False
         if self.active_limit_pins and self.settings.get(21) == "1":
             self.state = "Alarm"
             return [
@@ -1034,10 +1074,17 @@ class MockGrblController(BaseGrblController):
             round(self._raw_mpos_y, 3),
             round(self._raw_mpos_z, 3),
         )
+        acc: set[str] = set()
+        if self.flood_coolant_enabled:
+            acc.add("F")
+        if self.mist_coolant_enabled:
+            acc.add("M")
         return GrblStatus(
             state=self.state,
             position=pos,
             coord_label="MPos (simulated)",
             pins=frozenset(self.active_limit_pins),
             wco=self._last_wco,
+            accessories=frozenset(acc),
+            has_override_report=True,
         )

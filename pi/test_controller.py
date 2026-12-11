@@ -42,6 +42,7 @@ from planner import (
 )
 from test_axes_jog import AxisJogSession, load_jog_runtime, parse_limit_sides
 from test_camera_vision import COLOR_PRESETS, analyze_frame
+from test_gripper import GripperTestSession, parse_args as parse_gripper_args
 from test_manual_pick_place import ManualCameraSession
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
 
@@ -1343,6 +1344,190 @@ class TestMainControllerCalibrationAndIntervention(unittest.TestCase):
                 )
                 self.assertFalse(aborted)
                 self.assertEqual(load_gantry_position(pos_path), Point3D(25.0, 10.0, 10.0))
+
+
+class TestGripperPhase1Support(unittest.TestCase):
+    def test_parse_grbl_status_full_parses_coolant_accessories_and_overrides(self) -> None:
+        s_flood = parse_grbl_status_full(
+            "<Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100|A:F>"
+        )
+        self.assertEqual(s_flood.accessories, frozenset({"F"}))
+        self.assertTrue(s_flood.has_override_report)
+        self.assertIs(s_flood.flood_coolant, True)
+
+        s_off = parse_grbl_status_full(
+            "<Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100>"
+        )
+        self.assertEqual(s_off.accessories, frozenset())
+        self.assertTrue(s_off.has_override_report)
+        self.assertIs(s_off.flood_coolant, False)
+
+        s_wco_only = parse_grbl_status_full(
+            "<Idle|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>"
+        )
+        self.assertFalse(s_wco_only.has_override_report)
+        self.assertIsNone(s_wco_only.flood_coolant)
+
+        s_multi = parse_grbl_status_full(
+            "<Run|MPos:1.000,2.000,3.000|FS:600,1000|Ov:100,100,100|A:SFM>"
+        )
+        self.assertEqual(s_multi.accessories, frozenset({"S", "F", "M"}))
+        self.assertIs(s_multi.flood_coolant, True)
+
+    def test_gripper_session_disarms_and_restores_hard_limits_and_verifies_d8(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            self.assertEqual(grbl.settings[21], "1")
+            grbl.sent_commands.clear()
+
+            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=True)
+            desc = session.disarm_hard_limits()
+            self.assertIn("temporarily disarmed ($21=0", desc)
+            self.assertEqual(grbl.settings[21], "0")
+            self.assertEqual(grbl.sent_commands, ["$$", "$21=0"])
+
+            grbl.initialize()
+            _, close_msg = session.process_line("t")
+            self.assertIn("sent M8", close_msg)
+            self.assertIn("D8=HIGH (5V) [verified]", close_msg)
+            self.assertIn("Gripper=CLOSED", close_msg)
+            self.assertTrue(session.pin_high)
+
+            _, open_msg = session.process_line("t")
+            self.assertIn("sent M9", open_msg)
+            self.assertIn("D8=LOW (0V) [verified]", open_msg)
+            self.assertIn("Gripper=OPEN", open_msg)
+            self.assertFalse(session.pin_high)
+
+            self.assertTrue(session.restore_hard_limits())
+            self.assertEqual(grbl.settings[21], "1")
+            # Second call is a no-op
+            self.assertFalse(session.restore_hard_limits())
+
+    def test_keep_hard_limits_flag_leaves_setting_21_unchanged(self) -> None:
+        args = parse_gripper_args(["--port", "COM8", "--keep-hard-limits"])
+        self.assertTrue(args.keep_hard_limits)
+
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.settings[21] = "1"
+            grbl.sent_commands.clear()
+            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
+            desc = session.disarm_hard_limits()
+            self.assertIn("unchanged", desc)
+            self.assertEqual(grbl.settings[21], "1")
+            self.assertEqual(grbl.sent_commands, [])
+            self.assertFalse(session.restore_hard_limits())
+
+    def test_gripper_session_recovers_from_asynchronous_post_ok_alarm_via_soft_reset(self) -> None:
+        class AsyncRelaySpikeMock(MockGrblController):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.spike_on_next_status_after_m8 = False
+                self._pending_spike = False
+
+            def send_command(self, command: str, timeout_s=None) -> str:
+                res = super().send_command(command, timeout_s=timeout_s)
+                if self.spike_on_next_status_after_m8 and command.strip().upper() == "M8":
+                    self.spike_on_next_status_after_m8 = False
+                    self._pending_spike = True
+                return res
+
+            def get_raw_detailed_status(self):
+                if self._pending_spike:
+                    self._pending_spike = False
+                    self.state = "Alarm"
+                    self.flood_coolant_enabled = False
+                    raise GrblAlarmError(
+                        "GRBL reported alarm during status query: ALARM:1",
+                        alarm_code=1,
+                        raw_line="ALARM:1",
+                    )
+                return super().get_raw_detailed_status()
+
+        cfg = GantryConfig()
+        grbl = AsyncRelaySpikeMock(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
+
+            # Simulate relay EMI tripping ALARM:1 ~10 ms after M8 returned 'ok'
+            grbl.spike_on_next_status_after_m8 = True
+            keep, alarm_msg = session.process_line("t")
+            self.assertTrue(keep)
+            self.assertIn("ALARM TRIGGERED", alarm_msg)
+            self.assertIn("Auto-sent soft reset (Ctrl-X)", alarm_msg)
+            self.assertIn("D8=LOW (0V) [verified]", alarm_msg)
+            self.assertFalse(session.pin_high)
+            self.assertEqual(grbl.soft_reset_count, 1)
+            self.assertEqual(grbl.state, "Alarm")
+
+            # Attempting M8 while still locked in Alarm raises a clear unlock hint
+            with self.assertRaises(GrblError) as lock_ctx:
+                session.process_line("m8")
+            self.assertIn("run 'unlock' first", str(lock_ctx.exception))
+
+            # Unlocking in-place recovers without restarting the program
+            _, unlock_msg = session.process_line("unlock")
+            self.assertIn("GRBL unlocked ($X) and modal state restored", unlock_msg)
+            self.assertEqual(grbl.state, "Idle")
+
+            _, ok_msg = session.process_line("t")
+            self.assertIn("D8=HIGH (5V) [verified]", ok_msg)
+            self.assertTrue(session.pin_high)
+
+            # Manual 'reset' command forces D8 LOW and restores G21/G90/G94
+            _, reset_msg = session.process_line("reset")
+            self.assertIn("Sent GRBL soft reset (Ctrl-X)", reset_msg)
+            self.assertFalse(session.pin_high)
+            self.assertIn("D8=LOW (0V) [verified]", reset_msg)
+
+    def test_gripper_session_polls_second_frame_when_wco_defers_override_and_warns_on_mismatch(self) -> None:
+        class DeferredOverrideSerial:
+            is_open = True
+
+            def __init__(self) -> None:
+                self.written: list[bytes] = []
+                self._queue: list[bytes] = []
+                self._status_queries = 0
+
+            def write(self, data: bytes) -> int:
+                self.written.append(data)
+                if data == b"M8\n":
+                    self._queue.append(b"ok\r\n")
+                elif data == b"?":
+                    self._status_queries += 1
+                    if self._status_queries == 1:
+                        # Frame 1 has |WCO: and omits |Ov:/|A:
+                        self._queue.append(
+                            b"<Idle|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>\r\n"
+                        )
+                    else:
+                        # Frame 2 includes |Ov: without |A:F -> D8 is actually LOW!
+                        self._queue.append(
+                            b"<Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100>\r\n"
+                        )
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def readline(self) -> bytes:
+                return self._queue.pop(0) if self._queue else b""
+
+        cfg = GantryConfig()
+        grbl = GrblController(cfg.grbl, cfg.workspace)
+        fake = DeferredOverrideSerial()
+        grbl._serial = fake
+
+        session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
+        _, out = session.process_line("m8")
+        self.assertEqual(fake.written, [b"M8\n", b"?", b"?"])
+        self.assertFalse(session.pin_high)
+        self.assertIn("WARNING: hardware D8 readback is LOW (0V)", out)
 
 
 if __name__ == "__main__":
