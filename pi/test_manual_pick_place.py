@@ -27,7 +27,7 @@ from grbl_controller import (
     GrblError,
     MockGrblController,
 )
-from gripper import GripperController
+from gripper import GripperController, run_gripper_subcommand
 from main import (
     GantryOrchestrator,
     handle_limit_switch_intervention,
@@ -46,6 +46,7 @@ Commands (replacing OpenCV camera detections):
   clear              Clear queued objects
   reset-grid         Reset drop-off grid back to (180, 280, 10)
   park               Move gantry to safe scan park position
+  grip <cmd>         Test gripper (close|open|toggle|status) under $21=0 guard
   pos | status       Read current GRBL state and (X, Y, Z) position
   help               Show this help message
   quit | exit | q    Close GRBL connection and exit
@@ -144,6 +145,9 @@ class ManualCameraSession:
             self.orchestrator.park_for_scan()
             return True, f"Parked at {self.config.scan_park_position}."
 
+        if cmd in ("grip", "gripper"):
+            return True, run_gripper_subcommand(self.orchestrator.gripper, tokens[1:])
+
         if cmd in ("pos", "status"):
             state, pos, label = self.grbl.get_status()
             return True, f"GRBL state={state} | {label}: X={pos.x:.3f}, Y={pos.y:.3f}, Z={pos.z:.3f} mm"
@@ -215,6 +219,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Write max speed ($110-$112=600 mm/min) and travel limits ($130-$132) to GRBL EEPROM",
     )
+    parser.add_argument(
+        "--invert-limits",
+        action="store_true",
+        help="Set GRBL $5=1 for NC/active-HIGH limit switches (default: $5=0)",
+    )
+    parser.add_argument(
+        "--no-hard-limits",
+        action="store_true",
+        help="Leave GRBL $5/$21 unchanged instead of arming hard limits ($21=1)",
+    )
+    parser.add_argument(
+        "--invert-gripper",
+        action="store_true",
+        help="Swap gripper M8/M9 mapping (use M9 to close and M8 to open, e.g. for active-LOW relays)",
+    )
+    parser.add_argument(
+        "--placeholder-gripper",
+        action="store_true",
+        help="Log GRIPPER CLOSE / GRIPPER OPEN without sending M8/M9 commands to GRBL",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return parser.parse_args(argv)
 
@@ -244,7 +268,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     drop_planner = DropGridPlanner(config.drop_grid, config.workspace)
-    gripper = GripperController(dwell_s=config.gripper_dwell_s)
     grbl: BaseGrblController = (
         MockGrblController(
             config.grbl,
@@ -262,55 +285,81 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             position_callback=pos_cb,
         )
     )
+    gripper = GripperController(
+        dwell_s=config.gripper_dwell_s,
+        grbl=None if args.placeholder_gripper else grbl,
+        invert_logic=args.invert_gripper or config.gripper_invert,
+        manage_hard_limits=not args.no_hard_limits,
+    )
 
     with grbl:
         try:
-            grbl.initialize(
-                home=args.home,
-                unlock=args.unlock,
-                configure_grbl_limits=args.configure_grbl,
-                allow_alarm=True,
-            )
-        except (GrblAlarmError, GrblError):
-            grbl.soft_reset()
-            grbl.initialize(
-                home=args.home,
-                unlock=args.unlock,
-                configure_grbl_limits=args.configure_grbl,
-                allow_alarm=True,
-            )
-
-        status = grbl.get_detailed_status()
-        if status.state == "Alarm" or status.limit_pins:
-            if not handle_limit_switch_intervention(grbl):
-                return 2
-
-        orchestrator = GantryOrchestrator(config, grbl, gripper, drop_planner)
-        session = ManualCameraSession(config, grbl, orchestrator, drop_planner)
-
-        print("\n=== Gantry Manual Camera-Replacement Test ===")
-        print(HELP_TEXT)
-        while True:
             try:
-                line = input("camera> ")
-            except (EOFError, KeyboardInterrupt):
-                print("\nExiting manual camera test.")
-                break
+                grbl.initialize(
+                    home=args.home,
+                    unlock=args.unlock,
+                    configure_grbl_limits=args.configure_grbl,
+                    allow_alarm=True,
+                )
+            except (GrblAlarmError, GrblError):
+                grbl.soft_reset()
+                grbl.initialize(
+                    home=args.home,
+                    unlock=args.unlock,
+                    configure_grbl_limits=args.configure_grbl,
+                    allow_alarm=True,
+                )
 
-            try:
-                keep_running, message = session.process_line(line)
-            except GrblAlarmError as exc:
-                if not handle_limit_switch_intervention(grbl, from_alarm_exc=exc):
+            if not args.no_hard_limits:
+                try:
+                    grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+                except (GrblAlarmError, GrblError):
+                    grbl.soft_reset()
+                    grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+
+            status = grbl.get_detailed_status()
+            if status.state == "Alarm" or status.limit_pins:
+                if not handle_limit_switch_intervention(
+                    grbl,
+                    manage_hard_limits=not args.no_hard_limits,
+                ):
                     return 2
-                continue
-            except (ValueError, GrblError) as exc:
-                print(f"Error: {exc}")
-                continue
 
-            if message:
-                print(message)
-            if not keep_running:
-                break
+            orchestrator = GantryOrchestrator(config, grbl, gripper, drop_planner)
+            session = ManualCameraSession(config, grbl, orchestrator, drop_planner)
+
+            print("\n=== Gantry Manual Camera-Replacement Test ===")
+            print(HELP_TEXT)
+            while True:
+                try:
+                    line = input("camera> ")
+                except (EOFError, KeyboardInterrupt):
+                    print("\nExiting manual camera test.")
+                    break
+
+                try:
+                    keep_running, message = session.process_line(line)
+                except GrblAlarmError as exc:
+                    if not handle_limit_switch_intervention(
+                        grbl,
+                        manage_hard_limits=not args.no_hard_limits,
+                        from_alarm_exc=exc,
+                    ):
+                        return 2
+                    continue
+                except (ValueError, GrblError) as exc:
+                    print(f"Error: {exc}")
+                    continue
+
+                if message:
+                    print(message)
+                if not keep_running:
+                    break
+        finally:
+            try:
+                gripper.safe_release()
+            except GrblError as exc:
+                print(f"Warning: failed to release gripper on exit: {exc}")
 
     return 0
 

@@ -119,8 +119,9 @@ class GantryConfig:
     safe_z: float = 60.0
     # Park position outside the disorganized zone so fixed camera has clear sightline
     scan_park_position: Point3D = field(default_factory=lambda: Point3D(180.0, 280.0, 60.0))
-    # Placeholder gripper dwell time in seconds
+    # Pneumatic gripper actuation dwell & $21=0 guard wait time in seconds (>= 250 ms)
     gripper_dwell_s: float = 0.25
+    gripper_invert: bool = False
     drop_grid: DropGridConfig = field(default_factory=DropGridConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     grbl: GrblConfig = field(default_factory=GrblConfig)

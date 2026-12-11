@@ -42,8 +42,12 @@ from planner import (
 )
 from test_axes_jog import AxisJogSession, load_jog_runtime, parse_limit_sides
 from test_camera_vision import COLOR_PRESETS, analyze_frame
-from test_gripper import GripperTestSession, parse_args as parse_gripper_args
-from test_manual_pick_place import ManualCameraSession
+from test_gripper import (
+    GripperTestSession,
+    _configure_startup_hard_limits,
+    parse_args as parse_gripper_args,
+)
+from test_manual_pick_place import ManualCameraSession, main as manual_pick_place_entry
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
 
 
@@ -1374,53 +1378,89 @@ class TestGripperPhase1Support(unittest.TestCase):
         self.assertEqual(s_multi.accessories, frozenset({"S", "F", "M"}))
         self.assertIs(s_multi.flood_coolant, True)
 
-    def test_gripper_session_disarms_and_restores_hard_limits_and_verifies_d8(self) -> None:
+    def test_gripper_session_uses_per_toggle_hard_limit_guard_and_verifies_d8(self) -> None:
         cfg = GantryConfig()
         grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        sleeps: list[float] = []
         with grbl:
-            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            grbl.initialize()
+            manage, desc = _configure_startup_hard_limits(
+                grbl, keep_hard_limits=False, no_hard_limits=False
+            )
+            self.assertTrue(manage)
+            self.assertIn("per-toggle $21=0 -> 250 ms wait -> $21=1", desc)
             self.assertEqual(grbl.settings[21], "1")
             grbl.sent_commands.clear()
 
-            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=True)
-            desc = session.disarm_hard_limits()
-            self.assertIn("temporarily disarmed ($21=0", desc)
-            self.assertEqual(grbl.settings[21], "0")
-            self.assertEqual(grbl.sent_commands, ["$$", "$21=0"])
+            session = GripperTestSession(
+                cfg,
+                grbl,
+                dwell_s=0.25,
+                manage_hard_limits=True,
+                guard_delay_s=0.25,
+                sleep_fn=sleeps.append,
+            )
 
-            grbl.initialize()
             _, close_msg = session.process_line("t")
             self.assertIn("sent M8", close_msg)
             self.assertIn("D8=HIGH (5V) [verified]", close_msg)
             self.assertIn("Gripper=CLOSED", close_msg)
             self.assertTrue(session.pin_high)
+            self.assertEqual(grbl.settings[21], "1")
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M8", "$21=1"])
+            self.assertEqual(sleeps, [0.25])
 
+            grbl.sent_commands.clear()
             _, open_msg = session.process_line("t")
             self.assertIn("sent M9", open_msg)
             self.assertIn("D8=LOW (0V) [verified]", open_msg)
             self.assertIn("Gripper=OPEN", open_msg)
             self.assertFalse(session.pin_high)
-
-            self.assertTrue(session.restore_hard_limits())
             self.assertEqual(grbl.settings[21], "1")
-            # Second call is a no-op
-            self.assertFalse(session.restore_hard_limits())
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M9", "$21=1"])
+            self.assertEqual(sleeps, [0.25, 0.25])
 
-    def test_keep_hard_limits_flag_leaves_setting_21_unchanged(self) -> None:
-        args = parse_gripper_args(["--port", "COM8", "--keep-hard-limits"])
-        self.assertTrue(args.keep_hard_limits)
+            # Exit safety de-energize when closed also uses the $21=0 -> M9 -> 250ms -> $21=1 guard
+            session.process_line("c")
+            grbl.sent_commands.clear()
+            self.assertTrue(session.safe_deenergize())
+            self.assertFalse(session.pin_high)
+            self.assertEqual(grbl.settings[21], "1")
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M9", "$21=1"])
+            # Already open -> no-op
+            self.assertFalse(session.safe_deenergize())
+
+    def test_keep_and_no_hard_limits_flags_on_test_gripper(self) -> None:
+        args_keep = parse_gripper_args(["--port", "COM8", "--keep-hard-limits"])
+        self.assertTrue(args_keep.keep_hard_limits)
+        args_no = parse_gripper_args(["--port", "COM8", "--no-hard-limits"])
+        self.assertTrue(args_no.no_hard_limits)
 
         cfg = GantryConfig()
         grbl = MockGrblController(cfg.grbl, cfg.workspace)
         with grbl:
             grbl.settings[21] = "1"
             grbl.sent_commands.clear()
-            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
-            desc = session.disarm_hard_limits()
-            self.assertIn("unchanged", desc)
+            manage_keep, desc_keep = _configure_startup_hard_limits(
+                grbl, keep_hard_limits=True, no_hard_limits=False
+            )
+            self.assertFalse(manage_keep)
+            self.assertIn("unchanged", desc_keep)
             self.assertEqual(grbl.settings[21], "1")
             self.assertEqual(grbl.sent_commands, [])
-            self.assertFalse(session.restore_hard_limits())
+
+            session_keep = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=manage_keep)
+            session_keep.process_line("m8")
+            self.assertEqual(grbl.sent_commands, ["M8"])
+
+            grbl.sent_commands.clear()
+            manage_no, desc_no = _configure_startup_hard_limits(
+                grbl, keep_hard_limits=False, no_hard_limits=True
+            )
+            self.assertFalse(manage_no)
+            self.assertIn("$21=0 via --no-hard-limits", desc_no)
+            self.assertEqual(grbl.settings[21], "0")
+            self.assertEqual(grbl.sent_commands, ["$$", "$21=0"])
 
     def test_gripper_session_recovers_from_asynchronous_post_ok_alarm_via_soft_reset(self) -> None:
         class AsyncRelaySpikeMock(MockGrblController):
@@ -1452,9 +1492,12 @@ class TestGripperPhase1Support(unittest.TestCase):
         grbl = AsyncRelaySpikeMock(cfg.grbl, cfg.workspace)
         with grbl:
             grbl.initialize()
-            session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            session = GripperTestSession(
+                cfg, grbl, dwell_s=0.0, manage_hard_limits=True, guard_delay_s=0.0
+            )
 
-            # Simulate relay EMI tripping ALARM:1 ~10 ms after M8 returned 'ok'
+            # Simulate ALARM:1 firing right after $21=1 re-arms on status check
             grbl.spike_on_next_status_after_m8 = True
             keep, alarm_msg = session.process_line("t")
             self.assertTrue(keep)
@@ -1465,19 +1508,23 @@ class TestGripperPhase1Support(unittest.TestCase):
             self.assertEqual(grbl.soft_reset_count, 1)
             self.assertEqual(grbl.state, "Alarm")
 
-            # Attempting M8 while still locked in Alarm raises a clear unlock hint
+            # Attempting M8 while locked in Alarm fails cleanly BEFORE touching $21
+            grbl.sent_commands.clear()
             with self.assertRaises(GrblError) as lock_ctx:
                 session.process_line("m8")
             self.assertIn("run 'unlock' first", str(lock_ctx.exception))
+            self.assertEqual(grbl.sent_commands, [])
 
             # Unlocking in-place recovers without restarting the program
             _, unlock_msg = session.process_line("unlock")
             self.assertIn("GRBL unlocked ($X) and modal state restored", unlock_msg)
             self.assertEqual(grbl.state, "Idle")
 
+            grbl.sent_commands.clear()
             _, ok_msg = session.process_line("t")
             self.assertIn("D8=HIGH (5V) [verified]", ok_msg)
             self.assertTrue(session.pin_high)
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M8", "$21=1"])
 
             # Manual 'reset' command forces D8 LOW and restores G21/G90/G94
             _, reset_msg = session.process_line("reset")
@@ -1496,17 +1543,22 @@ class TestGripperPhase1Support(unittest.TestCase):
 
             def write(self, data: bytes) -> int:
                 self.written.append(data)
-                if data == b"M8\n":
+                if data in (b"G4 P0\n", b"M8\n"):
                     self._queue.append(b"ok\r\n")
                 elif data == b"?":
                     self._status_queries += 1
-                    if self._status_queries == 1:
-                        # Frame 1 has |WCO: and omits |Ov:/|A:
+                    if self._status_queries <= 2:
+                        # Query 1: pre-check before M8; Query 2: wait_for_idle()
+                        self._queue.append(
+                            b"<Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100>\r\n"
+                        )
+                    elif self._status_queries == 3:
+                        # Post-M8 Frame 1 has |WCO: and omits |Ov:/|A:
                         self._queue.append(
                             b"<Idle|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>\r\n"
                         )
                     else:
-                        # Frame 2 includes |Ov: without |A:F -> D8 is actually LOW!
+                        # Post-M8 Frame 2 includes |Ov: without |A:F -> D8 is actually LOW!
                         self._queue.append(
                             b"<Idle|MPos:0.000,0.000,0.000|FS:0,0|Ov:100,100,100>\r\n"
                         )
@@ -1523,11 +1575,219 @@ class TestGripperPhase1Support(unittest.TestCase):
         fake = DeferredOverrideSerial()
         grbl._serial = fake
 
-        session = GripperTestSession(cfg, grbl, dwell_s=0.0, manage_hard_limits=False)
+        session = GripperTestSession(
+            cfg, grbl, dwell_s=0.0, manage_hard_limits=False, guard_delay_s=0.0
+        )
         _, out = session.process_line("m8")
-        self.assertEqual(fake.written, [b"M8\n", b"?", b"?"])
+        self.assertEqual(fake.written, [b"?", b"G4 P0\n", b"?", b"M8\n", b"?", b"?"])
         self.assertFalse(session.pin_high)
         self.assertIn("WARNING: hardware D8 readback is LOW (0V)", out)
+
+
+class TestGuardedGripperIntegration(unittest.TestCase):
+    def test_gripper_controller_guarded_sequence_sleep_motion_lock_and_invert(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        events: list[tuple[str, object]] = []
+
+        orig_wait = grbl.wait_for_idle
+        orig_send = grbl.send_command
+
+        def traced_wait(timeout_s=None):
+            events.append(("wait_for_idle", None))
+            return orig_wait(timeout_s=timeout_s)
+
+        def traced_send(command: str, timeout_s=None) -> str:
+            res = orig_send(command, timeout_s=timeout_s)
+            events.append(("send", command.strip()))
+            return res
+
+        def traced_sleep(sec: float) -> None:
+            events.append(("sleep", sec))
+            # Motion must be blocked while $21=0 guard wait is active
+            with self.assertRaises(GrblError):
+                grbl.move_xy(10.0, 10.0)
+            with self.assertRaises(GrblError):
+                grbl.move_relative(dx=1.0)
+
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            grbl.wait_for_idle = traced_wait  # type: ignore[method-assign]
+            grbl.send_command = traced_send  # type: ignore[method-assign]
+
+            gripper = GripperController(
+                dwell_s=0.25,
+                grbl=grbl,
+                manage_hard_limits=True,
+                guard_delay_s=0.25,
+                sleep_fn=traced_sleep,
+            )
+            gripper.close()
+            self.assertTrue(gripper.is_closed)
+            self.assertTrue(gripper.pin_high)
+            self.assertEqual(
+                events,
+                [
+                    ("wait_for_idle", None),
+                    ("send", "$21=0"),
+                    ("send", "M8"),
+                    ("sleep", 0.25),
+                    ("send", "$21=1"),
+                ],
+            )
+            self.assertEqual(grbl.settings[21], "1")
+            # Motion is unblocked again after $21=1
+            grbl.move_xy(10.0, 10.0)
+
+            events.clear()
+            gripper.open()
+            self.assertFalse(gripper.is_closed)
+            self.assertFalse(gripper.pin_high)
+            self.assertEqual(
+                events,
+                [
+                    ("wait_for_idle", None),
+                    ("send", "$21=0"),
+                    ("send", "M9"),
+                    ("sleep", 0.25),
+                    ("send", "$21=1"),
+                ],
+            )
+
+            # Inverted mapping swaps M8/M9, and manage_hard_limits=False skips $21
+            grbl.sent_commands.clear()
+            inv_gripper = GripperController(
+                dwell_s=0.0,
+                grbl=grbl,
+                invert_logic=True,
+                manage_hard_limits=False,
+                guard_delay_s=0.0,
+            )
+            inv_gripper.close()
+            inv_gripper.open()
+            self.assertEqual(grbl.sent_commands, ["M9", "M8"])
+
+            # Even if sleep_fn raises, $21=1 is restored and motion lock is cleared
+            def failing_sleep(_sec: float) -> None:
+                raise RuntimeError("sleep interrupted")
+
+            err_gripper = GripperController(
+                dwell_s=0.25,
+                grbl=grbl,
+                manage_hard_limits=True,
+                guard_delay_s=0.25,
+                sleep_fn=failing_sleep,
+            )
+            with self.assertRaises(RuntimeError):
+                err_gripper.close()
+            self.assertEqual(grbl.settings[21], "1")
+            self.assertFalse(grbl._motion_blocked_by_gripper)
+
+    def test_orchestrator_pick_and_place_sends_guarded_m8_and_m9_while_stationary(self) -> None:
+        cfg = replace(GantryConfig(), gripper_dwell_s=0.0)
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        sleeps: list[float] = []
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            grbl.sent_commands.clear()
+
+            gripper = GripperController(
+                dwell_s=0.25,
+                grbl=grbl,
+                manage_hard_limits=True,
+                guard_delay_s=0.25,
+                sleep_fn=sleeps.append,
+            )
+            planner = DropGridPlanner(cfg.drop_grid, cfg.workspace)
+            orchestrator = GantryOrchestrator(cfg, grbl, gripper, planner)
+
+            orchestrator.execute_pick_and_place(
+                Point3D(25.0, 30.0, 10.0),
+                Point3D(180.0, 280.0, 10.0),
+            )
+
+        self.assertEqual(
+            grbl.sent_commands,
+            [
+                "G1 Z60.000 F600.0",
+                "G1 X25.000 Y30.000 F600.0",
+                "G1 Z10.000 F600.0",
+                "$21=0",
+                "M8",
+                "$21=1",
+                "G1 Z60.000 F600.0",
+                "G1 X180.000 Y280.000 F600.0",
+                "G1 Z10.000 F600.0",
+                "$21=0",
+                "M9",
+                "$21=1",
+                "G1 Z60.000 F600.0",
+            ],
+        )
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+    def test_manual_pick_place_and_axes_jog_grip_commands_use_guarded_sequence(self) -> None:
+        cfg = replace(GantryConfig(), gripper_dwell_s=0.0)
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+
+            jog_session = AxisJogSession(cfg, grbl, step_mm=1.0, manage_hard_limits=True)
+            grbl.sent_commands.clear()
+            _, msg_c = jog_session.process_line("grip close")
+            self.assertIn("GRIPPER CLOSE", msg_c)
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M8", "$21=1"])
+            _, msg_s = jog_session.process_line("grip status")
+            self.assertIn("Gripper=CLOSED | D8=HIGH (5V)", msg_s)
+            grbl.sent_commands.clear()
+            _, msg_o = jog_session.process_line("grip toggle")
+            self.assertIn("GRIPPER OPEN", msg_o)
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M9", "$21=1"])
+
+            gripper = GripperController(dwell_s=0.0, grbl=grbl, manage_hard_limits=True)
+            planner = DropGridPlanner(cfg.drop_grid, cfg.workspace)
+            orchestrator = GantryOrchestrator(cfg, grbl, gripper, planner)
+            manual_session = ManualCameraSession(cfg, grbl, orchestrator, planner)
+
+            grbl.sent_commands.clear()
+            _, m_c = manual_session.process_line("grip close")
+            self.assertIn("GRIPPER CLOSE", m_c)
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M8", "$21=1"])
+
+            grbl.sent_commands.clear()
+            _, m_o = manual_session.process_line("grip open")
+            self.assertIn("GRIPPER OPEN", m_o)
+            self.assertEqual(grbl.sent_commands, ["$21=0", "M9", "$21=1"])
+
+    def test_main_and_manual_pick_place_entry_dry_run_complete_cleanly(self) -> None:
+        rc = main_entry(["--dry-run", "--mock-detections", "--allow-uncalibrated"])
+        self.assertEqual(rc, 0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            # Verify manual_pick_place_entry runs cleanly when mocked stdin exits
+            import builtins
+            orig_input = builtins.input
+            cmds = iter(["25 30", "run", "q"])
+            builtins.input = lambda _prompt="": next(cmds)
+            try:
+                rc_manual = manual_pick_place_entry(
+                    [
+                        "--dry-run",
+                        "--allow-uncalibrated",
+                        "--axis-calibration",
+                        str(cal_path),
+                        "--position-file",
+                        str(pos_path),
+                    ]
+                )
+            finally:
+                builtins.input = orig_input
+            self.assertEqual(rc_manual, 0)
 
 
 if __name__ == "__main__":

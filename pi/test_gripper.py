@@ -5,6 +5,12 @@ GRBL's ``COOLANT_FLOOD`` output in ``cpu_map.h`` under ``CPU_MAP_2560_INITIAL``)
 without modifying any GRBL firmware files:
   - ``M8`` drives Digital Pin 8 HIGH (5V)
   - ``M9`` drives Digital Pin 8 LOW (0V)
+
+Each individual actuation uses the hard-limit switching guard by default:
+  1. Wait for GRBL Idle (motion stationary)
+  2. Block gantry motion and set ``$21=0``
+  3. Send ``M8`` or ``M9`` and wait >= 250 ms for relay + solenoid settling
+  4. Restore ``$21=1`` and query live ``?`` status to verify hardware D8
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
@@ -30,11 +36,16 @@ from grbl_controller import (
     GrblStatus,
     MockGrblController,
 )
+from gripper import (
+    GRIPPER_PIN_HIGH_CMD,
+    GRIPPER_PIN_LOW_CMD,
+    MIN_HARD_LIMIT_GUARD_DELAY_S,
+    execute_guarded_coolant_command,
+    resolve_guard_delay_s,
+)
 
 
 GRIPPER_ARDUINO_PIN = "Digital Pin 8 (D8 / PORTH bit 5, COOLANT_FLOOD)"
-GRIPPER_PIN_HIGH_CMD = "M8"
-GRIPPER_PIN_LOW_CMD = "M9"
 
 HELP_TEXT = """\
 Pneumatic gripper test commands (Arduino Mega Digital Pin 8 / D8 via M8 & M9):
@@ -50,7 +61,10 @@ Pneumatic gripper test commands (Arduino Mega Digital Pin 8 / D8 via M8 & M9):
   reset                  Send GRBL soft reset (Ctrl-X), forcing D8 LOW (0V)
   settings | $$          Print current GRBL EEPROM settings ($$)
   help | h               Show this help message
-  quit | exit | q        De-energize D8 (M9), restore $21 if changed, and exit
+  quit | exit | q        Safely de-energize D8 (M9 under $21 guard) and exit
+
+Per-toggle guard (active unless --keep-hard-limits or --no-hard-limits is passed):
+  Every toggle sends $21=0 -> M8/M9 -> >=250 ms wait (motion blocked) -> $21=1.
 
 Wiring & polarity tip:
   Wire the relay input to Arduino Mega Digital Pin 8 (D8).
@@ -67,9 +81,11 @@ class GripperTestSession:
         self,
         config: GantryConfig,
         grbl: BaseGrblController,
-        dwell_s: float = 0.25,
+        dwell_s: float = MIN_HARD_LIMIT_GUARD_DELAY_S,
         invert_logic: bool = False,
         manage_hard_limits: bool = True,
+        guard_delay_s: Optional[float] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if dwell_s < 0:
             raise ValueError("dwell_s must be non-negative.")
@@ -78,11 +94,11 @@ class GripperTestSession:
         self.dwell_s = float(dwell_s)
         self.invert_logic = bool(invert_logic)
         self.manage_hard_limits = bool(manage_hard_limits)
+        self.guard_delay_s = None if guard_delay_s is None else max(0.0, float(guard_delay_s))
+        self.sleep_fn = sleep_fn
         self.close_cmd = GRIPPER_PIN_LOW_CMD if self.invert_logic else GRIPPER_PIN_HIGH_CMD
         self.open_cmd = GRIPPER_PIN_HIGH_CMD if self.invert_logic else GRIPPER_PIN_LOW_CMD
         self.pin_high: bool = False
-        self._saved_hard_limits: Optional[str] = None
-        self._hard_limits_disarmed: bool = False
 
     @property
     def is_closed(self) -> bool:
@@ -94,39 +110,6 @@ class GripperTestSession:
 
     def _gripper_state_label(self) -> str:
         return "CLOSED" if self.is_closed else "OPEN"
-
-    def disarm_hard_limits(self) -> str:
-        """Temporarily set GRBL $21=0 during stationary gripper bench testing."""
-        if not self.manage_hard_limits:
-            return "unchanged (--keep-hard-limits)"
-
-        try:
-            settings = self.grbl.read_settings()
-        except GrblAlarmError:
-            self.grbl.soft_reset()
-            settings = self.grbl.read_settings()
-
-        self._saved_hard_limits = settings.get(21)
-        if self._saved_hard_limits == "1":
-            try:
-                self.grbl.send_command("$21=0")
-            except GrblAlarmError:
-                self.grbl.soft_reset()
-                self.grbl.send_command("$21=0")
-            self._hard_limits_disarmed = True
-            return "temporarily disarmed ($21=0; will restore $21=1 on exit)"
-        return f"$21={self._saved_hard_limits or '0'} (already disabled)"
-
-    def restore_hard_limits(self) -> bool:
-        """Restore GRBL $21=1 on exit if this session disarmed it."""
-        if not self._hard_limits_disarmed or self._saved_hard_limits != "1":
-            return False
-        try:
-            self.grbl.send_command("$21=1")
-        except GrblAlarmError:
-            self.grbl.soft_reset()
-        self._hard_limits_disarmed = False
-        return True
 
     def _query_live_status(self) -> GrblStatus:
         """Query live GRBL status and sync pin_high with hardware COOLANT_FLOOD (|A:F)."""
@@ -171,8 +154,31 @@ class GripperTestSession:
 
     def _send_pin_command(self, cmd: str, action_label: str, wait_dwell: bool = True) -> str:
         expected_high = cmd == GRIPPER_PIN_HIGH_CMD
+        pre_status = self.grbl.get_detailed_status()
+        if pre_status.state == "Alarm":
+            self.pin_high = False
+            raise GrblError("GRBL is in Alarm lock — run 'unlock' first.")
+
+        guard_s = resolve_guard_delay_s(
+            self.grbl,
+            manage_hard_limits=self.manage_hard_limits,
+            guard_delay_s=self.guard_delay_s,
+        )
+        wait_s = max(self.dwell_s if wait_dwell else 0.0, guard_s)
+
+        def _on_sent() -> None:
+            self.pin_high = expected_high
+
         try:
-            self.grbl.send_command(cmd)
+            execute_guarded_coolant_command(
+                self.grbl,
+                cmd,
+                wait_s=wait_s,
+                guard_s=guard_s,
+                manage_hard_limits=self.manage_hard_limits,
+                sleep_fn=self.sleep_fn,
+                on_command_sent=_on_sent,
+            )
         except GrblAlarmError:
             raise
         except GrblError as exc:
@@ -182,10 +188,6 @@ class GripperTestSession:
                     f"{exc} (GRBL is in Alarm lock — run 'unlock' first)."
                 ) from exc
             raise
-
-        self.pin_high = expected_high
-        if wait_dwell and self.dwell_s > 0:
-            time.sleep(self.dwell_s)
 
         status = self._query_live_status()
         verify_note = ""
@@ -212,6 +214,17 @@ class GripperTestSession:
     def toggle_gripper(self) -> str:
         return self.open_gripper() if self.is_closed else self.close_gripper()
 
+    def safe_deenergize(self) -> bool:
+        """Safely de-energize D8 (M9) under per-toggle hard-limit guard on exit."""
+        if not self.pin_high:
+            return False
+        try:
+            self._send_pin_command(GRIPPER_PIN_LOW_CMD, "SAFETY RESET")
+        except GrblAlarmError:
+            self.grbl.soft_reset()
+            self.pin_high = False
+        return True
+
     def cycle_gripper(self, count: int = 1, delay_s: float = 1.0) -> str:
         if count < 1:
             raise ValueError("Cycle count must be at least 1.")
@@ -223,12 +236,12 @@ class GripperTestSession:
             close_msg = self.close_gripper(wait_dwell=False)
             lines.append(f"  [{idx}/{count}] {close_msg}")
             if delay_s > 0:
-                time.sleep(delay_s)
+                self.sleep_fn(delay_s)
                 self._query_live_status()
             open_msg = self.open_gripper(wait_dwell=False)
             lines.append(f"  [{idx}/{count}] {open_msg}")
             if delay_s > 0 and idx < count:
-                time.sleep(delay_s)
+                self.sleep_fn(delay_s)
                 self._query_live_status()
         return "\n".join(lines)
 
@@ -328,6 +341,44 @@ class GripperTestSession:
             return True, self.handle_alarm(exc)
 
 
+def _configure_startup_hard_limits(
+    grbl: BaseGrblController,
+    *,
+    keep_hard_limits: bool,
+    no_hard_limits: bool,
+) -> Tuple[bool, str]:
+    """Configure initial $21 state and return ``(manage_hard_limits, description)``."""
+    if no_hard_limits:
+        try:
+            settings = grbl.read_settings()
+        except GrblAlarmError:
+            grbl.soft_reset()
+            settings = grbl.read_settings()
+        if settings.get(21) != "0":
+            try:
+                grbl.send_command("$21=0")
+            except GrblAlarmError:
+                grbl.soft_reset()
+                grbl.send_command("$21=0")
+        return False, "disabled ($21=0 via --no-hard-limits)"
+
+    if keep_hard_limits:
+        return False, "unchanged (--keep-hard-limits; raw unguarded M8/M9)"
+
+    try:
+        settings = grbl.read_settings()
+    except GrblAlarmError:
+        grbl.soft_reset()
+        settings = grbl.read_settings()
+    if settings.get(21) != "1":
+        try:
+            grbl.send_command("$21=1")
+        except GrblAlarmError:
+            grbl.soft_reset()
+            grbl.send_command("$21=1")
+    return True, "armed ($21=1; per-toggle $21=0 -> 250 ms wait -> $21=1 guard)"
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Interactive pneumatic gripper test tool via GRBL Digital Pin 8 (M8/M9)."
@@ -346,7 +397,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--dwell",
         type=float,
-        default=0.25,
+        default=MIN_HARD_LIMIT_GUARD_DELAY_S,
         help="Dwell time in seconds after open/close commands (default: 0.25)",
     )
     parser.add_argument(
@@ -367,7 +418,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--keep-hard-limits",
         action="store_true",
-        help="Leave GRBL hard limits ($21) unchanged instead of temporarily setting $21=0 during gripper test",
+        help="Leave GRBL $21 unchanged and send M8/M9 without per-toggle $21=0/$21=1 guarding",
+    )
+    parser.add_argument(
+        "--no-hard-limits",
+        action="store_true",
+        help="Set GRBL $21=0 on startup and omit per-toggle $21=0/$21=1 switching",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return parser.parse_args(argv)
@@ -393,21 +449,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     with grbl:
+        try:
+            grbl.initialize(home=False, unlock=args.unlock, allow_alarm=True)
+        except (GrblAlarmError, GrblError):
+            grbl.soft_reset()
+            grbl.initialize(home=False, unlock=args.unlock, allow_alarm=True)
+
+        manage_hard_limits, hard_limits_desc = _configure_startup_hard_limits(
+            grbl,
+            keep_hard_limits=args.keep_hard_limits,
+            no_hard_limits=args.no_hard_limits,
+        )
+
         session = GripperTestSession(
             config=config,
             grbl=grbl,
             dwell_s=args.dwell,
             invert_logic=args.invert,
-            manage_hard_limits=not args.keep_hard_limits,
+            manage_hard_limits=manage_hard_limits,
         )
         try:
-            hard_limits_desc = session.disarm_hard_limits()
-            try:
-                grbl.initialize(home=False, unlock=args.unlock, allow_alarm=True)
-            except (GrblAlarmError, GrblError):
-                grbl.soft_reset()
-                grbl.initialize(home=False, unlock=args.unlock, allow_alarm=True)
-
             print("\n=== Pneumatic Gripper Test (GRBL Digital Pin 8 / M8 & M9) ===")
             print(f"Arduino Pin : {GRIPPER_ARDUINO_PIN}")
             print(f"Mapping     : close={session.close_cmd}, open={session.open_cmd} (invert={session.invert_logic})")
@@ -440,28 +501,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if not keep_running:
                     break
         finally:
-            if session.pin_high:
-                try:
-                    grbl.send_command(GRIPPER_PIN_LOW_CMD)
-                    session.pin_high = False
-                    if session.dwell_s > 0:
-                        time.sleep(min(session.dwell_s, 0.25))
-                    print("Safety reset: sent M9 to de-energize D8 (LOW / 0V) on exit.")
-                except GrblAlarmError:
-                    try:
-                        grbl.soft_reset()
-                        session.pin_high = False
-                        print("Safety reset: GRBL soft-reset de-energized D8 (LOW / 0V) on exit.")
-                    except GrblError as reset_exc:
-                        print(f"Warning: failed to soft-reset after alarm on exit: {reset_exc}")
-                except GrblError as exc:
-                    print(f"Warning: failed to send M9 on exit: {exc}")
-
             try:
-                if session.restore_hard_limits():
-                    print("Restored GRBL hard limits ($21=1) on exit.")
+                if session.safe_deenergize():
+                    print("Safety reset: de-energized D8 (M9 -> LOW / 0V) on exit.")
             except GrblError as exc:
-                print(f"Warning: failed to restore GRBL hard limits ($21=1) on exit: {exc}")
+                print(f"Warning: failed to de-energize D8 on exit: {exc}")
 
     return 0
 

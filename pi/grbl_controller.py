@@ -188,6 +188,7 @@ class BaseGrblController(ABC):
         self._current_y: float = float(init_pos.y)
         self._current_z: float = float(init_pos.z)
         self._position_callback: Optional[Callable[[Point3D], None]] = position_callback
+        self._motion_blocked_by_gripper: bool = False
 
         if grbl_config.feed_rate_mm_min <= 0:
             raise ValueError("GRBL feed_rate_mm_min must be positive.")
@@ -463,6 +464,8 @@ class BaseGrblController(ABC):
         wait: bool = False,
     ) -> str:
         """Send a validated G1 linear move and optionally wait until physical Idle."""
+        if self._motion_blocked_by_gripper:
+            raise GrblError("Motion is blocked while gripper actuation ($21=0 guard) is in progress.")
         cmd = self.format_linear_move(x=x, y=y, z=z, feed_rate=feed_rate)
         self.send_command(cmd)
         if x is not None:
@@ -509,6 +512,8 @@ class BaseGrblController(ABC):
 
         Intended for manual axis-direction verification (e.g. +/-1 mm steps).
         """
+        if self._motion_blocked_by_gripper:
+            raise GrblError("Motion is blocked while gripper actuation ($21=0 guard) is in progress.")
         if dx == 0.0 and dy == 0.0 and dz == 0.0:
             raise ValueError("At least one of dx, dy, or dz must be non-zero.")
 

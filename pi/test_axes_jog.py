@@ -38,6 +38,7 @@ from grbl_controller import (
     GrblStatus,
     MockGrblController,
 )
+from gripper import GripperController, run_gripper_subcommand
 
 
 LIMIT_SWITCH_PINS: Dict[str, str] = {"x": "D10", "y": "D11", "z": "D12"}
@@ -64,6 +65,7 @@ Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
   toggle-enable      Toggle steppers between always-enabled ($1=255) and idle-disabled
   invert-enable [0|1] Flip or set GRBL $4 enable polarity (+ soft reset to update D13)
   backoff <ax> <mm>  Carefully jog off a triggered switch when side is unknown (<= 10 mm)
+  grip <cmd>         Control gripper (close|open|toggle|status) under $21=0 guard
   step <mm>          Change default step size for +x/-x/+y/-y/+z/-z (default: 1.0 mm)
   zero               Set current physical position as work origin (G92 X0 Y0 Z0)
   home               Run GRBL homing cycle ($H)
@@ -124,6 +126,7 @@ class AxisJogSession:
         invert_limits: bool = False,
         manage_hard_limits: bool = True,
         axis_calibration: Optional[AxisCalibrationData] = None,
+        invert_gripper: bool = False,
     ) -> None:
         if step_mm <= 0:
             raise ValueError("step_mm must be positive.")
@@ -143,6 +146,12 @@ class AxisJogSession:
         self._blocked_dir: Dict[str, int] = {}
         self._saved_idle_delay_ms: int = DEFAULT_IDLE_LOCK_TIME_MS
         self._cached_invert_enable: bool = False
+        self.gripper = GripperController(
+            dwell_s=config.gripper_dwell_s,
+            grbl=grbl,
+            invert_logic=bool(invert_gripper or config.gripper_invert),
+            manage_hard_limits=self.manage_hard_limits,
+        )
 
     def _effective_blocked_dir(self, axis: str) -> Optional[int]:
         if axis in self._blocked_dir:
@@ -633,6 +642,9 @@ class AxisJogSession:
             self.grbl.send_command("$$")
             return True, "Printed GRBL settings ($$)."
 
+        if cmd in ("grip", "gripper"):
+            return True, run_gripper_subcommand(self.gripper, tokens[1:])
+
         if cmd == "step":
             if len(tokens) != 2:
                 return True, f"Current default step is {self.step_mm:.3f} mm. Usage: step <mm>"
@@ -728,6 +740,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Path to persisted gantry_position.json (default: pi/gantry_position.json)",
     )
     parser.add_argument("--dry-run", action="store_true", help="Simulate jogs without opening serial hardware")
+    parser.add_argument(
+        "--invert-gripper",
+        action="store_true",
+        help="Swap gripper M8/M9 mapping (use M9 to close and M8 to open, e.g. for active-LOW relays)",
+    )
     parser.add_argument("--home", action="store_true", help="Run GRBL homing cycle ($H) on startup")
     parser.add_argument("--unlock", action="store_true", help="Send GRBL alarm unlock ($X) on startup")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
@@ -849,6 +866,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             invert_limits=args.invert_limits,
             manage_hard_limits=not args.no_hard_limits,
             axis_calibration=axis_cal,
+            invert_gripper=args.invert_gripper,
         )
 
         print("\n=== Gantry Axis Jog & Direction Test (+/-1 mm) ===")
@@ -872,35 +890,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(session.format_enable_status())
         print(f"Initial -> {session.format_position()}\n")
 
-        while True:
-            try:
-                line = input("jog> ")
-            except (EOFError, KeyboardInterrupt):
-                print("\nExiting axis jog test.")
-                break
-
-            try:
-                keep_running, message = session.process_line(line)
-            except GrblAlarmError as exc:
-                print(f"Alarm: {exc}")
+        try:
+            while True:
                 try:
-                    grbl.soft_reset()
-                    print(
-                        "Auto-reset GRBL out of alarm halt into Alarm lock. "
-                        "Run 'backoff <x|y|z> <+/-mm>' or 'unlock' to continue."
-                    )
-                    print(session.format_position())
-                except GrblError as reset_exc:
-                    print(f"Warning: soft reset failed ({reset_exc}). Try 'reset'.")
-                continue
-            except (ValueError, GrblError) as exc:
-                print(f"Error: {exc}")
-                continue
+                    line = input("jog> ")
+                except (EOFError, KeyboardInterrupt):
+                    print("\nExiting axis jog test.")
+                    break
 
-            if message:
-                print(message)
-            if not keep_running:
-                break
+                try:
+                    keep_running, message = session.process_line(line)
+                except GrblAlarmError as exc:
+                    print(f"Alarm: {exc}")
+                    try:
+                        grbl.soft_reset()
+                        print(
+                            "Auto-reset GRBL out of alarm halt into Alarm lock. "
+                            "Run 'backoff <x|y|z> <+/-mm>' or 'unlock' to continue."
+                        )
+                        print(session.format_position())
+                    except GrblError as reset_exc:
+                        print(f"Warning: soft reset failed ({reset_exc}). Try 'reset'.")
+                    continue
+                except (ValueError, GrblError) as exc:
+                    print(f"Error: {exc}")
+                    continue
+
+                if message:
+                    print(message)
+                if not keep_running:
+                    break
+        finally:
+            try:
+                session.gripper.safe_release()
+            except GrblError as exc:
+                print(f"Warning: failed to release gripper on exit: {exc}")
 
     return 0
 

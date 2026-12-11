@@ -5,7 +5,7 @@ Control software for a 3-axis gantry machine prototype equipped with a fixed ove
 - **Lower controller:** Arduino Mega running `grbl-Mega-1.1f.20170802` (`115200` baud over USB serial).
 - **Main controller (`pi/`):** Python application (laptop or Raspberry Pi) using OpenCV to detect **RED** objects in the disorganized zone `(0, 0, 0)` to `(100, 150, 100)` mm within a `200 x 300 x 100` mm workspace, pick the object nearest to `(0, 0, 0)` first, and place objects on a grid starting at `(180, 280, 10)` mm (`X` decrements by `30` mm down to `30` mm, then `Y` decrements by `30` mm and repeats).
 - **Speed limit:** Capped at `10 mm/s` (`600 mm/min`, `F600`) per axis.
-- **Gripper:** Main controller still uses placeholder logging (`GRIPPER CLOSE` / `GRIPPER OPEN` in `pi/gripper.py`); standalone pneumatic gripper testing is supported via `pi/test_gripper.py` on Arduino Mega `D8` (`M8` / `M9`).
+- **Gripper:** Pneumatic solenoid valve controlled on Arduino Mega `D8` (`M8` / `M9` in `pi/gripper.py` and `pi/test_gripper.py`), using a stationary hard-limit guard (`$21=0` -> `M8`/`M9` -> `250 ms` settle wait -> `$21=1`) so relay/solenoid switching never trips `ALARM:1`. Pass `--placeholder-gripper` for log-only simulation.
 
 ---
 
@@ -66,7 +66,8 @@ Under the default `CPU_MAP_2560_INITIAL` configuration in `grbl-Mega-1.1f.201708
 - **Serial G-code Commands (`115200` baud):**
   - `M8` — Drives `D8` **HIGH (`5V`)** (default: **close** gripper)
   - `M9` — Drives `D8` **LOW (`0V`)** (default: **open** gripper; also forced LOW automatically by GRBL on boot, reset, alarm/abort, and `M2`/`M30` program end)
-- **Relay Wiring & Polarity:** Connect Arduino Mega `D8` -> relay `IN` (plus `5V` -> `VCC` and `GND` -> `GND`), and wire the solenoid valve power through the relay switch terminals (`COM` + `NO` or `NC`). Many 5V relay modules are active-LOW (energize at `0V`); either choose the `NO`/`NC` terminal that keeps the gripper open when `D8 = 0V` (`M9`), or pass `--invert` to `pi/test_gripper.py`.
+- **Relay Wiring & Polarity:** Connect Arduino Mega `D8` -> relay `IN` (plus `5V` -> `VCC` and `GND` -> `GND`), and wire the solenoid valve power through the relay switch terminals (`COM` + `NO` or `NC`). Many 5V relay modules are active-LOW (energize at `0V`); either choose the `NO`/`NC` terminal that keeps the gripper open when `D8 = 0V` (`M9`), or pass `--invert` / `--invert-gripper`.
+- **Hard-Limit Switching Guard (`$21=0` -> `M8`/`M9` -> `250 ms` -> `$21=1`):** Whenever hard limits are enabled (`$21=1`), `pi/gripper.py`, `pi/test_gripper.py`, `pi/test_axes_jog.py`, `pi/test_manual_pick_place.py`, and `pi/main.py` automatically wait for GRBL `Idle`, block axis motion, send `$21=0`, toggle `M8`/`M9`, wait `250 ms` (`0.25 s`) for the 5V/24V relays and solenoid coil to settle, and re-arm `$21=1` before any subsequent move.
 - *(Optional notes: `COOLANT_MIST` on Digital Pin 9 via `M7`/`M9` is also available if a second digital output is needed; if `CPU_MAP_2560_RAMPS_BOARD` is used instead, `COOLANT_FLOOD` maps to Digital Pin 10.)*
 
 ---
@@ -121,6 +122,7 @@ Interactive commands at `jog> `:
 - `watch` — poll and print limit-switch transitions live until `Ctrl-C`
 - `en` / `enable` / `disable [ms]` / `toggle-enable` / `invert-enable [0|1]` — check and toggle the shared stepper Enable pin on `D13` (onboard Mega `L` LED, `$1` idle lock, `$4` polarity)
 - `backoff <axis> <mm>` — carefully jog off a triggered switch when its side is unknown (`<= 10 mm`)
+- `grip <close|open|toggle|status>` — actuate the pneumatic gripper under the `$21=0` -> `250 ms` -> `$21=1` guard (use `--invert-gripper` if active-LOW)
 - `step <mm>` — change default step size (default `1.0 mm`)
 - `zero` — set current physical position as work origin `(0, 0, 0)` via `G92`
 - `home` / `unlock` / `reset` — send GRBL `$H`, `$X` (restoring `G21`/`G90`/`G94`), or `Ctrl-X` soft reset
@@ -129,14 +131,16 @@ Interactive commands at `jog> `:
 > **Tip:** If an axis moves opposite to the expected positive direction when sent `+1 mm`, invert its direction in GRBL with `$3=<mask>` (X = `1`, Y = `2`, Z = `4`; sum values to invert multiple axes).
 
 ### Step 3: Test the Pneumatic Gripper (`pi/test_gripper.py`)
-Use this standalone script to test opening and closing the solenoid valve on Arduino Mega **Digital Pin 8 (`D8`)** via GRBL `M8`/`M9` commands before integrating it into the main controller:
+Use this standalone script to test opening and closing the solenoid valve on Arduino Mega **Digital Pin 8 (`D8`)** via GRBL `M8`/`M9` commands. By default, every toggle waits for `Idle`, sends `$21=0`, toggles `M8`/`M9`, waits `250 ms` (motion blocked), restores `$21=1`, and verifies hardware `D8` via `?`:
 
 ```bash
-# Real hardware (use --unlock if GRBL boots in Alarm lock)
+# Real hardware (per-toggle $21=0 -> 250 ms -> $21=1 guard active; add --unlock if in Alarm)
 python pi/test_gripper.py --port COM3 --unlock
 
 # Real hardware with an active-LOW relay (swaps M8/M9 mapping)
 python pi/test_gripper.py --port COM3 --unlock --invert
+
+# Optional flags: --keep-hard-limits (unguarded M8/M9) | --no-hard-limits ($21=0)
 
 # Dry-run without Arduino Mega
 python pi/test_gripper.py --dry-run
@@ -147,18 +151,20 @@ Interactive commands at `gripper> `:
 - `open` / `o` / `0` — open gripper (`M9` -> `D8 LOW / 0V`, or `M8` with `--invert`)
 - `toggle` / `t` — toggle between open and closed
 - `cycle [count] [delay]` — run `count` close/open cycles (defaults: `1` cycle, `1.0 s` delay)
-- `m8` / `m9` — send raw `M8` (`5V`) or `M9` (`0V`) directly
-- `status` / `s` / `?` — read current GRBL state, `D8` level, and gripper state
+- `m8` / `m9` — send raw `M8` (`5V`) or `M9` (`0V`) directly (still guarded by default)
+- `status` / `s` / `?` — read current GRBL state, verified `D8` level, and gripper state
 - `dwell <seconds>` — set post-actuation dwell time (default `0.25 s`)
-- `unlock` / `$$` — send GRBL `$X` unlock or print `$$` settings
-- `quit` — de-energize `D8` (`M9`), close serial port, and exit
+- `unlock` / `reset` / `$$` — send GRBL `$X` unlock, `Ctrl-X` soft reset, or print `$$` settings
+- `quit` — safely de-energize `D8` (`M9` under guard), close serial port, and exit
 
 ### Step 4: Test Pick-and-Place Without a Camera (`pi/test_manual_pick_place.py`)
-Type object coordinates in place of the camera while running the exact same main-controller logic (disorganized-zone filtering, nearest-to-origin priority, GRBL `G1 ... F600` moves, placeholder `GRIPPER CLOSE` / `GRIPPER OPEN`, and drop-grid placement):
+Type object coordinates in place of the camera while running the exact same main-controller logic (disorganized-zone filtering, nearest-to-origin priority, GRBL `G1 ... F600` moves, guarded `M8`/`M9` gripper actuation, and drop-grid placement):
 
 ```bash
 # Real hardware (requires pi/axis_calibration.json & pi/gantry_position.json, or pass --allow-uncalibrated)
 python pi/test_manual_pick_place.py --port COM3
+
+# Optional flags: --invert-gripper | --placeholder-gripper | --invert-limits | --no-hard-limits
 
 # Dry-run without Arduino Mega
 python pi/test_manual_pick_place.py --dry-run --allow-uncalibrated
@@ -169,8 +175,8 @@ Interactive commands at `camera> `:
 - `run` (or `go`) — process all queued objects through the main controller flow
 - `pick <x> <y> [z]` — immediately pick and place one typed object
 - `list` / `clear` / `reset-grid` — inspect queue, clear queue, or reset drop grid to `(180, 280, 10)`
-- `park` / `pos` — move to scan park position or query current GRBL position
-- `quit` — exit
+- `park` / `grip <close|open|toggle|status>` / `pos` — move to scan park position, test gripper, or query GRBL position
+- `quit` — safely release gripper, close serial port, and exit
 
 ### Step 5: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
 Test OpenCV object detection, change target colors, and tune HSV thresholds for your lighting **without** connecting the gantry machine:
@@ -217,7 +223,9 @@ python pi/main.py --port COM3 --camera 0 --configure-grbl
 Useful `pi/main.py` flags:
 - `--home` — run GRBL `$H` homing on startup (when limit switches are installed)
 - `--unlock` — send GRBL `$X` unlock on startup
-- `--rescan` — re-capture a fresh camera frame after each pick-and-place (enable once a physical gripper is installed so objects are physically removed)
+- `--rescan` — re-capture a fresh camera frame after each pick-and-place (removes objects with the physical gripper)
+- `--invert-gripper` — swap `M8`/`M9` mapping (use `M9` to close and `M8` to open, e.g. for active-LOW relays)
+- `--placeholder-gripper` — log `GRIPPER CLOSE` / `GRIPPER OPEN` without sending `M8`/`M9` commands to GRBL
 - `--image <path>` — test OpenCV detection on a saved workspace photo instead of a live webcam
 - `--dry-run` — log validated G-code commands without opening serial hardware
 

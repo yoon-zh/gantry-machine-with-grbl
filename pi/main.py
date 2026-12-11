@@ -61,7 +61,7 @@ from vision import (
 
 
 class GantryOrchestrator:
-    """Coordinates vision detections, drop-grid planning, GRBL motion, and gripper logs."""
+    """Coordinates vision detections, drop-grid planning, GRBL motion, and gripper control."""
 
     def __init__(
         self,
@@ -97,7 +97,7 @@ class GantryOrchestrator:
         self.grbl.move_xy(pick_pos.x, pick_pos.y)
         # 2. Lower to object Z and wait for physical arrival before closing gripper
         self.grbl.move_z(pick_pos.z, wait=True)
-        # 3. Placeholder gripper close (logs 'GRIPPER CLOSE', sends no GRBL command)
+        # 3. Actuate gripper close (M8/M9 under $21=0 guard, or placeholder log)
         self.gripper.close()
         # 4. Lift to safe travel height
         self.grbl.move_z(self.config.safe_z)
@@ -105,7 +105,7 @@ class GantryOrchestrator:
         self.grbl.move_xy(drop_pos.x, drop_pos.y)
         # 6. Lower to drop Z (10 mm) and wait for physical arrival before opening gripper
         self.grbl.move_z(drop_pos.z, wait=True)
-        # 7. Placeholder gripper open (logs 'GRIPPER OPEN', sends no GRBL command)
+        # 7. Actuate gripper open (M9/M8 under $21=0 guard, or placeholder log)
         self.gripper.open()
         # 8. Retract to safe clearance height
         self.grbl.move_z(self.config.safe_z, wait=True)
@@ -526,6 +526,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Re-scan camera after every pick-and-place (use once physical gripper is installed)",
     )
+    parser.add_argument(
+        "--invert-gripper",
+        action="store_true",
+        help="Swap gripper M8/M9 mapping (use M9 to close and M8 to open, e.g. for active-LOW relays)",
+    )
+    parser.add_argument(
+        "--placeholder-gripper",
+        action="store_true",
+        help="Log GRIPPER CLOSE / GRIPPER OPEN without sending M8/M9 commands to GRBL",
+    )
     parser.add_argument("--home", action="store_true", help="Run GRBL homing cycle ($H) on startup")
     parser.add_argument("--unlock", action="store_true", help="Send GRBL alarm unlock ($X) on startup")
     parser.add_argument(
@@ -567,7 +577,6 @@ def main(
 
     scan_fn = _make_scan_function(args, config, logger)
     drop_planner = DropGridPlanner(config.drop_grid, config.workspace)
-    gripper = GripperController(dwell_s=config.gripper_dwell_s)
     grbl: BaseGrblController = (
         MockGrblController(
             config.grbl,
@@ -585,73 +594,86 @@ def main(
             position_callback=pos_cb,
         )
     )
+    gripper = GripperController(
+        dwell_s=config.gripper_dwell_s,
+        logger=logger,
+        grbl=None if args.placeholder_gripper else grbl,
+        invert_logic=args.invert_gripper or config.gripper_invert,
+        manage_hard_limits=not args.no_hard_limits,
+    )
 
     with grbl:
         try:
-            grbl.initialize(
-                home=args.home,
-                unlock=args.unlock,
-                configure_grbl_limits=args.configure_grbl,
-                allow_alarm=True,
-            )
-        except (GrblAlarmError, GrblError):
-            grbl.soft_reset()
-            grbl.initialize(
-                home=args.home,
-                unlock=args.unlock,
-                configure_grbl_limits=args.configure_grbl,
-                allow_alarm=True,
-            )
-
-        if not args.no_hard_limits:
             try:
-                grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+                grbl.initialize(
+                    home=args.home,
+                    unlock=args.unlock,
+                    configure_grbl_limits=args.configure_grbl,
+                    allow_alarm=True,
+                )
             except (GrblAlarmError, GrblError):
                 grbl.soft_reset()
-                grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+                grbl.initialize(
+                    home=args.home,
+                    unlock=args.unlock,
+                    configure_grbl_limits=args.configure_grbl,
+                    allow_alarm=True,
+                )
 
-        startup_status = grbl.get_detailed_status()
-        if startup_status.state == "Alarm" or startup_status.limit_pins:
-            resumed = handle_limit_switch_intervention(
-                grbl,
-                manage_hard_limits=not args.no_hard_limits,
-                input_fn=input_fn,
-                print_fn=print_fn,
-                logger=logger,
-            )
-            if not resumed:
-                return 2
+            if not args.no_hard_limits:
+                try:
+                    grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+                except (GrblAlarmError, GrblError):
+                    grbl.soft_reset()
+                    grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
 
-        orchestrator = GantryOrchestrator(
-            config=config,
-            grbl=grbl,
-            gripper=gripper,
-            drop_planner=drop_planner,
-            logger=logger,
-        )
-
-        while True:
-            try:
-                if args.rescan:
-                    orchestrator.run_closed_loop_rescan(scan_fn)
-                else:
-                    orchestrator.park_for_scan()
-                    detections = scan_fn()
-                    orchestrator.run_single_scan(detections)
-                    orchestrator.park_for_scan()
-                break
-            except GrblAlarmError as exc:
+            startup_status = grbl.get_detailed_status()
+            if startup_status.state == "Alarm" or startup_status.limit_pins:
                 resumed = handle_limit_switch_intervention(
                     grbl,
                     manage_hard_limits=not args.no_hard_limits,
-                    from_alarm_exc=exc,
                     input_fn=input_fn,
                     print_fn=print_fn,
                     logger=logger,
                 )
                 if not resumed:
                     return 2
-                logger.info("Resuming gantry controller after manual limit-switch intervention.")
+
+            orchestrator = GantryOrchestrator(
+                config=config,
+                grbl=grbl,
+                gripper=gripper,
+                drop_planner=drop_planner,
+                logger=logger,
+            )
+
+            while True:
+                try:
+                    if args.rescan:
+                        orchestrator.run_closed_loop_rescan(scan_fn)
+                    else:
+                        orchestrator.park_for_scan()
+                        detections = scan_fn()
+                        orchestrator.run_single_scan(detections)
+                        orchestrator.park_for_scan()
+                    break
+                except GrblAlarmError as exc:
+                    resumed = handle_limit_switch_intervention(
+                        grbl,
+                        manage_hard_limits=not args.no_hard_limits,
+                        from_alarm_exc=exc,
+                        input_fn=input_fn,
+                        print_fn=print_fn,
+                        logger=logger,
+                    )
+                    if not resumed:
+                        return 2
+                    logger.info("Resuming gantry controller after manual limit-switch intervention.")
+        finally:
+            try:
+                gripper.safe_release()
+            except GrblError as exc:
+                logger.warning("Failed to release gripper on exit: %s", exc)
 
     return 0
 
