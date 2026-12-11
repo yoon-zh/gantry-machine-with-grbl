@@ -21,25 +21,62 @@ _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
+from axis_calibration import AxisCalibrationData, DEFAULT_AXIS_CALIBRATION_FILE
 from config import GantryConfig
 from vision import _require_opencv, cv2, np
 
 
-def calibrate(camera_index: int, image_path: str | None, output_path: Path) -> None:
+def resolve_camera_world_bounds(
+    axis_cal_path: Path = DEFAULT_AXIS_CALIBRATION_FILE,
+    allow_uncalibrated: bool = False,
+) -> Tuple[float, float, float, float]:
+    """Return ``(x_min, x_max, y_min, y_max)`` from axis calibration JSON (or defaults if allowed)."""
+    if axis_cal_path.exists():
+        cal = AxisCalibrationData.load(axis_cal_path)
+        return (
+            cal.axes["x"].min_mm,
+            cal.axes["x"].max_mm,
+            cal.axes["y"].min_mm,
+            cal.axes["y"].max_mm,
+        )
+    if allow_uncalibrated:
+        ws = GantryConfig().workspace
+        print(
+            f"WARNING: Axis calibration file not found at {axis_cal_path}; "
+            f"using uncalibrated default bounds X=[{ws.x_min:g}, {ws.x_max:g}], "
+            f"Y=[{ws.y_min:g}, {ws.y_max:g}] mm."
+        )
+        return (ws.x_min, ws.x_max, ws.y_min, ws.y_max)
+    raise FileNotFoundError(
+        f"Axis calibration file not found at {axis_cal_path}. "
+        "Run 'python pi/axis_calibration.py' first to measure workspace limits "
+        "(or pass --allow-uncalibrated to use default bounds)."
+    )
+
+
+def calibrate(
+    camera_index: int,
+    image_path: str | None,
+    output_path: Path,
+    axis_cal_path: Path = DEFAULT_AXIS_CALIBRATION_FILE,
+    allow_uncalibrated: bool = False,
+) -> None:
     _require_opencv()
-    config = GantryConfig()
-    ws = config.workspace
+    x_min, x_max, y_min, y_max = resolve_camera_world_bounds(
+        axis_cal_path=axis_cal_path,
+        allow_uncalibrated=allow_uncalibrated,
+    )
     world_points = [
-        [ws.x_min, ws.y_min],
-        [ws.x_max, ws.y_min],
-        [ws.x_max, ws.y_max],
-        [ws.x_min, ws.y_max],
+        [x_min, y_min],
+        [x_max, y_min],
+        [x_max, y_max],
+        [x_min, y_max],
     ]
     labels = [
-        f"1: ({ws.x_min:.0f}, {ws.y_min:.0f}) mm",
-        f"2: ({ws.x_max:.0f}, {ws.y_min:.0f}) mm",
-        f"3: ({ws.x_max:.0f}, {ws.y_max:.0f}) mm",
-        f"4: ({ws.x_min:.0f}, {ws.y_max:.0f}) mm",
+        f"1: ({x_min:g}, {y_min:g}) mm",
+        f"2: ({x_max:g}, {y_min:g}) mm",
+        f"3: ({x_max:g}, {y_max:g}) mm",
+        f"4: ({x_min:g}, {y_max:g}) mm",
     ]
 
     if image_path:
@@ -122,11 +159,19 @@ def calibrate(camera_index: int, image_path: str | None, output_path: Path) -> N
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Saved fixed-camera calibration to {output_path}")
 
-    # Show top-down warped preview so the operator can verify corner alignment
+    # Show top-down warped preview scaled proportionally to the calibrated (x, y) span
+    span_x = max(1.0, x_max - x_min)
+    span_y = max(1.0, y_max - y_min)
+    longest = max(span_x, span_y)
+    preview_w = max(200, int(round(600.0 * span_x / longest)))
+    preview_h = max(200, int(round(600.0 * span_y / longest)))
     img_pts = np.array(payload["image_points"], dtype=np.float32)
-    dst_pts = np.array([[0, 600], [400, 600], [400, 0], [0, 0]], dtype=np.float32)
+    dst_pts = np.array(
+        [[0, preview_h], [preview_w, preview_h], [preview_w, 0], [0, 0]],
+        dtype=np.float32,
+    )
     matrix = cv2.getPerspectiveTransform(img_pts, dst_pts)
-    warped = cv2.warpPerspective(frame, matrix, (400, 600))
+    warped = cv2.warpPerspective(frame, matrix, (preview_w, preview_h))
     cv2.imshow("Calibrated Workspace Preview (press any key)", warped)
     cv2.waitKey(0)
     cv2.destroyAllWindows()
@@ -141,8 +186,28 @@ def main() -> int:
         default=str(_PI_DIR / "calibration.json"),
         help="Output calibration JSON file path",
     )
+    parser.add_argument(
+        "--axis-calibration",
+        default=str(DEFAULT_AXIS_CALIBRATION_FILE),
+        help="Path to axis_calibration.json (default: pi/axis_calibration.json)",
+    )
+    parser.add_argument(
+        "--allow-uncalibrated",
+        action="store_true",
+        help="Fall back to default 200x300 mm bounds if axis_calibration.json is missing",
+    )
     args = parser.parse_args()
-    calibrate(args.camera, args.image, Path(args.output))
+    try:
+        calibrate(
+            args.camera,
+            args.image,
+            Path(args.output),
+            axis_cal_path=Path(args.axis_calibration),
+            allow_uncalibrated=args.allow_uncalibrated,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}")
+        return 1
     return 0
 
 

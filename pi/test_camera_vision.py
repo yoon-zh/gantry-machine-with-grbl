@@ -28,6 +28,11 @@ _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
+from axis_calibration import (
+    AxisCalibrationData,
+    DEFAULT_AXIS_CALIBRATION_FILE,
+    apply_calibration_to_config,
+)
 from config import GantryConfig, Point3D
 from planner import (
     distance_from_origin,
@@ -335,6 +340,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Initial HSV target color preset (default: red)",
     )
     parser.add_argument("--calibration", default=None, help="Path to camera homography calibration.json")
+    parser.add_argument(
+        "--axis-calibration",
+        default=str(DEFAULT_AXIS_CALIBRATION_FILE),
+        help="Path to axis_calibration.json (default: pi/axis_calibration.json)",
+    )
     parser.add_argument("--width", type=int, default=640, help="Requested camera width (default: 640)")
     parser.add_argument("--height", type=int, default=480, help="Requested camera height (default: 480)")
     parser.add_argument(
@@ -365,6 +375,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     base = GantryConfig()
+    axis_cal_path = Path(args.axis_calibration)
+    if axis_cal_path.exists():
+        base = apply_calibration_to_config(base, AxisCalibrationData.load(axis_cal_path))
     vision_cfg = replace(
         base.vision,
         camera_index=args.camera,

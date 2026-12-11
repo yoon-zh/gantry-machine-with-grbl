@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +13,16 @@ _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
+from axis_calibration import (
+    AxisCalibrationData,
+    AxisCalibrationSession,
+    SingleAxisCalibration,
+    apply_calibration_to_config,
+    compute_single_axis_calibration,
+    load_gantry_position,
+    save_gantry_position,
+)
+from calibrate_camera import resolve_camera_world_bounds
 from config import GantryConfig, GrblConfig, Point3D
 from grbl_controller import (
     GrblAlarmError,
@@ -21,14 +33,14 @@ from grbl_controller import (
     parse_grbl_status_full,
 )
 from gripper import GripperController
-from main import GantryOrchestrator
+from main import GantryOrchestrator, handle_limit_switch_intervention, main as main_entry
 from planner import (
     DropGridExhaustedError,
     DropGridPlanner,
     filter_disorganized_objects,
     select_nearest_to_origin,
 )
-from test_axes_jog import AxisJogSession, parse_limit_sides
+from test_axes_jog import AxisJogSession, load_jog_runtime, parse_limit_sides
 from test_camera_vision import COLOR_PRESETS, analyze_frame
 from test_manual_pick_place import ManualCameraSession
 from vision import CoordinateMapper, RedObjectDetector, cv2, generate_synthetic_workspace_frame
@@ -935,6 +947,402 @@ class TestStepperEnableSupport(unittest.TestCase):
             self.assertEqual(grbl.state, "Alarm")
             self.assertIn("DISABLED at idle", alarm_dis)
             self.assertEqual(grbl.sent_commands, ["$$", "$1=25", "<CTRL-X>"])
+
+
+class TestAxisCalibration(unittest.TestCase):
+    def test_compute_single_axis_calibration_directions_and_tolerance(self) -> None:
+        pos_cal = compute_single_axis_calibration(-50.0, 210.0, tolerance_mm=10.0)
+        self.assertEqual(pos_cal.direction, 1)
+        self.assertEqual(pos_cal.min_mm, 0.0)
+        self.assertEqual(pos_cal.max_mm, 240.0)
+        self.assertEqual(pos_cal.switch_min_mm, -10.0)
+        self.assertEqual(pos_cal.switch_max_mm, 250.0)
+        self.assertEqual(pos_cal.raw_travel_mm, 260.0)
+
+        neg_cal = compute_single_axis_calibration(100.0, -80.0, tolerance_mm=10.0)
+        self.assertEqual(neg_cal.direction, -1)
+        self.assertEqual(neg_cal.min_mm, 0.0)
+        self.assertEqual(neg_cal.max_mm, 160.0)
+        self.assertEqual(neg_cal.switch_min_mm, -10.0)
+        self.assertEqual(neg_cal.switch_max_mm, 170.0)
+        self.assertEqual(neg_cal.raw_travel_mm, 180.0)
+
+        with self.assertRaises(ValueError):
+            compute_single_axis_calibration(0.0, 20.0, tolerance_mm=10.0)
+
+    def test_wizard_measures_axes_handles_inversion_and_saves_files(self) -> None:
+        cfg = GantryConfig()
+        # Physical switches: X in [-130, 130] (260mm), Y in [-90, 90] (180mm), Z in [-45, 45] (90mm)
+        grbl = MockGrblController(
+            cfg.grbl,
+            cfg.workspace,
+            mock_switch_bounds={"x": (-130.0, 130.0), "y": (-90.0, 90.0), "z": (-45.0, 45.0)},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            with grbl:
+                grbl.initialize(allow_alarm=True)
+                grbl.configure_hard_limits(enable=True, invert_pins=False)
+                session = AxisCalibrationSession(
+                    cfg,
+                    grbl,
+                    tolerance_mm=10.0,
+                    poll_interval_s=0.0,
+                    output_path=cal_path,
+                    position_path=pos_path,
+                )
+
+                # X: test-jog '+', confirm dir (+1), seek min then max -> ends backed off from max (240.0)
+                # Y: test-jog '+', user inverts dir (-1), seek min then max -> ends backed off from max (160.0)
+                # Z: confirm dir (+1), seek min, user says that switch was actually 'max' (flips Z to -1!),
+                #    then seeks opposite switch ('min') -> ends backed off from min (0.0)
+                answers = iter([
+                    "+", "", "min", "", "", "",       # X
+                    "invert", "", "min", "", "", "",  # Y
+                    "", "min", "", "max", "",         # Z
+                ])
+                logs: list[str] = []
+                cal_data, resting_pos = session.run_wizard(
+                    input_fn=lambda _prompt: next(answers),
+                    print_fn=logs.append,
+                )
+
+            self.assertTrue(cal_path.exists())
+            self.assertTrue(pos_path.exists())
+            loaded_cal = AxisCalibrationData.load(cal_path)
+            loaded_pos = load_gantry_position(pos_path)
+
+            self.assertEqual(loaded_cal.axis_directions, (1, -1, -1))
+            self.assertEqual(loaded_cal.axes["x"].max_mm, 240.0)
+            self.assertEqual(loaded_cal.axes["y"].max_mm, 160.0)
+            self.assertEqual(loaded_cal.axes["z"].max_mm, 70.0)
+            self.assertEqual(resting_pos, Point3D(240.0, 160.0, 0.0))
+            self.assertEqual(loaded_pos, Point3D(240.0, 160.0, 0.0))
+
+    def test_repl_seek_and_save(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(
+            cfg.grbl,
+            cfg.workspace,
+            mock_switch_bounds={"x": (-60.0, 60.0), "y": (-70.0, 70.0), "z": (-35.0, 35.0)},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            with grbl:
+                grbl.initialize(allow_alarm=True)
+                grbl.configure_hard_limits(enable=True, invert_pins=False)
+                session = AxisCalibrationSession(
+                    cfg,
+                    grbl,
+                    tolerance_mm=10.0,
+                    poll_interval_s=0.0,
+                    output_path=cal_path,
+                    position_path=pos_path,
+                )
+                session.process_line("invert y")
+                session.process_line("seek x min")
+                session.process_line("seek x max")
+                session.process_line("seek y max")
+                session.process_line("seek y min")
+                session.process_line("seek z min")
+                session.process_line("seek z max")
+                keep, save_msg = session.process_line("save")
+                self.assertTrue(keep)
+                self.assertIn("Saved axis calibration", save_msg)
+
+            loaded_cal = AxisCalibrationData.load(cal_path)
+            self.assertEqual(loaded_cal.axis_directions, (1, -1, 1))
+            self.assertEqual(loaded_cal.axes["x"].max_mm, 100.0)
+            self.assertEqual(loaded_cal.axes["y"].max_mm, 120.0)
+            self.assertEqual(loaded_cal.axes["z"].max_mm, 50.0)
+            self.assertEqual(load_gantry_position(pos_path), Point3D(100.0, 0.0, 50.0))
+
+    def test_apply_calibration_to_config_preserves_defaults_and_scales_small_workspaces(self) -> None:
+        default_cal = AxisCalibrationData(
+            axes={
+                "x": SingleAxisCalibration(1, 0.0, 200.0, -10.0, 210.0, 220.0),
+                "y": SingleAxisCalibration(1, 0.0, 300.0, -10.0, 310.0, 320.0),
+                "z": SingleAxisCalibration(1, 0.0, 100.0, -10.0, 110.0, 120.0),
+            }
+        )
+        base = GantryConfig()
+        self.assertEqual(apply_calibration_to_config(base, default_cal), base)
+
+        for dims in ((265.0, 175.0, 72.0), (50.0, 60.0, 30.0), (25.0, 25.0, 20.0)):
+            cal = AxisCalibrationData(
+                axes={
+                    "x": SingleAxisCalibration(1, 0.0, dims[0], -10.0, dims[0] + 10.0, dims[0] + 20.0),
+                    "y": SingleAxisCalibration(1, 0.0, dims[1], -10.0, dims[1] + 10.0, dims[1] + 20.0),
+                    "z": SingleAxisCalibration(1, 0.0, dims[2], -10.0, dims[2] + 10.0, dims[2] + 20.0),
+                }
+            )
+            scaled = apply_calibration_to_config(base, cal)
+            self.assertTrue(scaled.workspace.contains(scaled.scan_park_position))
+            planner = DropGridPlanner(scaled.drop_grid, scaled.workspace)
+            self.assertGreater(planner.total_slots, 0)
+            for slot in planner.all_slots:
+                self.assertTrue(scaled.workspace.contains(slot))
+                self.assertFalse(scaled.disorganized_zone.contains(slot))
+
+
+class TestCalibratedCoordinateMappingAndPersistence(unittest.TestCase):
+    def test_initial_position_inverted_directions_wco_and_alarm_stop_persistence(self) -> None:
+        cfg = GantryConfig()
+        saved_positions: list[Point3D] = []
+        # Logical workspace 0..200 x 0..300 x 0..100
+        # Initial logical position = (120, 80, 45), directions = (-1, 1, -1)
+        # Raw X switch at -20 means logical X = 120 + (-1)*(-20 - 0) = 140
+        grbl = MockGrblController(
+            cfg.grbl,
+            cfg.workspace,
+            axis_directions=(-1, 1, -1),
+            initial_position=Point3D(120.0, 80.0, 45.0),
+            position_callback=saved_positions.append,
+            mock_switch_bounds={"x": (-20.0, 200.0), "y": (-200.0, 250.0), "z": (-100.0, 100.0)},
+        )
+        with grbl:
+            grbl.initialize()
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+
+            st0 = grbl.get_detailed_status()
+            self.assertEqual(st0.position, Point3D(120.0, 80.0, 45.0))
+
+            # Moving logical X to 100 means raw X moves by (-1)*(100 - 120) = +20
+            cmd = grbl.move_to(x=100.0, y=95.0, z=30.0, wait=True)
+            self.assertEqual(cmd, "G1 X20.000 Y15.000 Z15.000 F600.0")
+            self.assertEqual(saved_positions[-1], Point3D(100.0, 95.0, 30.0))
+
+            # Verify WCO parsing on real status strings
+            parsed_wco = parse_grbl_status_full(
+                "<Idle|WPos:5.000,10.000,2.000|WCO:15.000,5.000,13.000|Pn:Y>"
+            )
+            self.assertEqual(parsed_wco.wco, Point3D(15.0, 5.0, 13.0))
+            self.assertEqual(grbl._extract_raw_mpos(parsed_wco), Point3D(20.0, 15.0, 15.0))
+
+            # Moving logical X to 160 requires raw X = -40, which hits switch at raw X = -20 (logical X = 140)!
+            with self.assertRaises(GrblAlarmError):
+                grbl.move_to(x=160.0)
+            self.assertEqual(saved_positions[-1], Point3D(140.0, 95.0, 30.0))
+
+            # Soft reset keeps raw MPos and reports the exact stopped logical position
+            grbl.soft_reset()
+            after_reset = grbl.get_detailed_status()
+            self.assertEqual(after_reset.position, Point3D(140.0, 95.0, 30.0))
+            self.assertEqual(after_reset.limit_pins, ("X",))
+
+
+class TestCalibratedAxesJog(unittest.TestCase):
+    def test_uncalibrated_warns_and_starts_at_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = GantryConfig()
+            cfg, cal, dirs, init_pos, pos_cb, warning = load_jog_runtime(
+                base,
+                Path(tmpdir) / "axis_calibration.json",
+                Path(tmpdir) / "gantry_position.json",
+            )
+            self.assertIsNone(cal)
+            self.assertEqual(dirs, (1, 1, 1))
+            self.assertEqual(init_pos, Point3D(0.0, 0.0, 0.0))
+            self.assertIsNone(pos_cb)
+            self.assertIsNotNone(warning)
+            assert warning is not None
+            self.assertIn("NOT calibrated", warning)
+            self.assertEqual(cfg.workspace, base.workspace)
+
+    def test_calibrated_jog_warns_beyond_limits_persists_pos_and_stops_on_switch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            cal = AxisCalibrationData(
+                axes={
+                    "x": SingleAxisCalibration(-1, 0.0, 150.0, -10.0, 160.0, 170.0),
+                    "y": SingleAxisCalibration(1, 0.0, 220.0, -10.0, 230.0, 240.0),
+                    "z": SingleAxisCalibration(1, 0.0, 80.0, -10.0, 90.0, 100.0),
+                }
+            )
+            cal.save(cal_path)
+            save_gantry_position(Point3D(148.0, 10.0, 20.0), pos_path)
+
+            cfg, loaded_cal, dirs, init_pos, pos_cb, warning = load_jog_runtime(
+                GantryConfig(), cal_path, pos_path
+            )
+            self.assertIsNone(warning)
+            self.assertIsNotNone(loaded_cal)
+            self.assertEqual(dirs, (-1, 1, 1))
+            self.assertEqual(init_pos, Point3D(148.0, 10.0, 20.0))
+
+            # Switch at logical X=160 corresponds to raw X = -1 * (160 - 148) = -12
+            grbl = MockGrblController(
+                cfg.grbl,
+                cfg.workspace,
+                axis_directions=dirs,
+                initial_position=init_pos,
+                position_callback=pos_cb,
+                mock_switch_bounds={"x": (-12.0, 158.0)},
+            )
+            with grbl:
+                grbl.initialize()
+                grbl.configure_hard_limits(enable=True, invert_pins=False)
+                session = AxisJogSession(
+                    cfg,
+                    grbl,
+                    step_mm=5.0,
+                    axis_calibration=loaded_cal,
+                )
+
+                # 'zero' is protected while calibrated
+                _, zero_msg = session.process_line("zero")
+                self.assertIn("Refusing 'zero' while calibrated", zero_msg)
+
+                # Jog +5 mm on X (148 -> 153) exceeds calibrated max 150 -> allowed with warning
+                _, warn_msg = session.process_line("+x")
+                self.assertIn("WARNING: Target X=153.000 mm is beyond calibrated limits", warn_msg)
+                self.assertIn("X=153.000 mm", warn_msg)
+                self.assertEqual(load_gantry_position(pos_path), Point3D(153.0, 10.0, 20.0))
+
+                # Jog +10 mm more on X (153 -> 163) hits physical switch at 160 -> ALARM:1 stop
+                _, alarm_msg = session.process_line("x 10")
+                self.assertIn("HARD LIMIT TRIGGERED (ALARM:1)", alarm_msg)
+                self.assertEqual(grbl.state, "Alarm")
+                self.assertEqual(load_gantry_position(pos_path), Point3D(160.0, 10.0, 20.0))
+
+
+class TestCalibratedCameraBounds(unittest.TestCase):
+    def test_camera_world_bounds_from_axis_calibration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            with self.assertRaises(FileNotFoundError):
+                resolve_camera_world_bounds(cal_path, allow_uncalibrated=False)
+
+            self.assertEqual(
+                resolve_camera_world_bounds(cal_path, allow_uncalibrated=True),
+                (0.0, 200.0, 0.0, 300.0),
+            )
+
+            cal = AxisCalibrationData(
+                axes={
+                    "x": SingleAxisCalibration(1, 0.0, 245.0, -10.0, 255.0, 265.0),
+                    "y": SingleAxisCalibration(-1, 0.0, 175.0, -10.0, 185.0, 195.0),
+                    "z": SingleAxisCalibration(1, 0.0, 70.0, -10.0, 80.0, 90.0),
+                }
+            )
+            cal.save(cal_path)
+            self.assertEqual(
+                resolve_camera_world_bounds(cal_path, allow_uncalibrated=False),
+                (0.0, 245.0, 0.0, 175.0),
+            )
+
+
+class TestMainControllerCalibrationAndIntervention(unittest.TestCase):
+    def test_main_requires_calibration_unless_overridden(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            logs: list[str] = []
+            rc = main_entry(
+                [
+                    "--dry-run",
+                    "--mock-detections",
+                    "--axis-calibration",
+                    str(Path(tmpdir) / "axis_calibration.json"),
+                    "--position-file",
+                    str(Path(tmpdir) / "gantry_position.json"),
+                ],
+                print_fn=logs.append,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("calibrate first" in line.lower() for line in logs))
+
+    def test_main_persists_position_across_restart_with_scaled_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cal_path = Path(tmpdir) / "axis_calibration.json"
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            cal = AxisCalibrationData(
+                axes={
+                    "x": SingleAxisCalibration(-1, 0.0, 240.0, -10.0, 250.0, 260.0),
+                    "y": SingleAxisCalibration(1, 0.0, 180.0, -10.0, 190.0, 200.0),
+                    "z": SingleAxisCalibration(1, 0.0, 80.0, -10.0, 90.0, 100.0),
+                }
+            )
+            cal.save(cal_path)
+            save_gantry_position(Point3D(50.0, 40.0, 20.0), pos_path)
+
+            rc = main_entry(
+                [
+                    "--dry-run",
+                    "--mock-detections",
+                    "--axis-calibration",
+                    str(cal_path),
+                    "--position-file",
+                    str(pos_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            # Final park for 240x180x80: margin=min(20, 0.1*180)=18 -> (222, 162, 48)
+            saved_after_run1 = load_gantry_position(pos_path)
+            self.assertEqual(saved_after_run1, Point3D(222.0, 162.0, 48.0))
+
+            # Second boot reads saved (222, 162, 48) and completes cleanly
+            rc2 = main_entry(
+                [
+                    "--dry-run",
+                    "--mock-detections",
+                    "--axis-calibration",
+                    str(cal_path),
+                    "--position-file",
+                    str(pos_path),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(load_gantry_position(pos_path), Point3D(222.0, 162.0, 48.0))
+
+    def test_limit_switch_intervention_saves_position_and_allows_backoff_unlock_resume_or_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pos_path = Path(tmpdir) / "gantry_position.json"
+            cfg = GantryConfig()
+            grbl = MockGrblController(
+                cfg.grbl,
+                cfg.workspace,
+                initial_position=Point3D(10.0, 10.0, 10.0),
+                position_callback=lambda p: save_gantry_position(p, pos_path),
+                mock_switch_bounds={"x": (-10.0, 15.0)},
+            )
+            with grbl:
+                grbl.initialize()
+                grbl.configure_hard_limits(enable=True, invert_pins=False)
+                with self.assertRaises(GrblAlarmError) as exc_ctx:
+                    grbl.move_to(x=40.0)
+
+                # Stopped at raw X=15 => logical X=25
+                self.assertEqual(load_gantry_position(pos_path), Point3D(25.0, 10.0, 10.0))
+
+                # Operator checks status, tries illegal unlock while triggered, backs off -5, unlocks, resumes
+                inputs = iter(["pos", "unlock", "backoff x -5", "unlock", "resume"])
+                logs: list[str] = []
+                resumed = handle_limit_switch_intervention(
+                    grbl,
+                    manage_hard_limits=True,
+                    from_alarm_exc=exc_ctx.exception,
+                    input_fn=lambda _p: next(inputs),
+                    print_fn=logs.append,
+                )
+                self.assertTrue(resumed)
+                self.assertEqual(grbl.state, "Idle")
+                self.assertEqual(load_gantry_position(pos_path), Point3D(20.0, 10.0, 10.0))
+                self.assertTrue(any("still triggered" in line for line in logs))
+
+                # Trigger again and test abort
+                with self.assertRaises(GrblAlarmError) as exc_ctx2:
+                    grbl.move_to(x=40.0)
+                aborted = handle_limit_switch_intervention(
+                    grbl,
+                    manage_hard_limits=True,
+                    from_alarm_exc=exc_ctx2.exception,
+                    input_fn=lambda _p: "abort",
+                    print_fn=logs.append,
+                )
+                self.assertFalse(aborted)
+                self.assertEqual(load_gantry_position(pos_path), Point3D(25.0, 10.0, 10.0))
 
 
 if __name__ == "__main__":

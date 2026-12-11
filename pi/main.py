@@ -19,15 +19,30 @@ import logging
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Tuple
 
 # Ensure imports work whether invoked from repo root (`python pi/main.py`) or `pi/`
 _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
+from axis_calibration import (
+    AxisCalibrationData,
+    DEFAULT_AXIS_CALIBRATION_FILE,
+    DEFAULT_POSITION_FILE,
+    LIMIT_SWITCH_PINS,
+    apply_calibration_to_config,
+    load_gantry_position,
+    save_gantry_position,
+)
 from config import GantryConfig, Point3D
-from grbl_controller import BaseGrblController, GrblController, MockGrblController
+from grbl_controller import (
+    BaseGrblController,
+    GrblAlarmError,
+    GrblController,
+    GrblError,
+    MockGrblController,
+)
 from gripper import GripperController
 from planner import (
     DropGridExhaustedError,
@@ -104,10 +119,17 @@ class GantryOrchestrator:
         remaining: List[Point3D] = filter_disorganized_objects(
             detected_positions, self.config.disorganized_zone
         )
+        dz = self.config.disorganized_zone
         self.logger.info(
-            "Found %d disorganized RED object(s) in zone (0,0,0)..(100,150,100) "
+            "Found %d disorganized RED object(s) in zone (%.1f,%.1f,%.1f)..(%.1f,%.1f,%.1f) "
             "out of %d total workspace detection(s).",
             len(remaining),
+            dz.x_min,
+            dz.y_min,
+            dz.z_min,
+            dz.x_max,
+            dz.y_max,
+            dz.z_max,
             len(detected_positions),
         )
         if not remaining:
@@ -248,6 +270,208 @@ def _make_scan_function(
     return scan
 
 
+def load_calibrated_runtime(
+    base_config: GantryConfig,
+    axis_cal_path: Path,
+    position_path: Path,
+    *,
+    allow_uncalibrated: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> Tuple[
+    GantryConfig,
+    Tuple[int, int, int],
+    Point3D,
+    Optional[Callable[[Point3D], None]],
+    Optional[AxisCalibrationData],
+]:
+    """Load calibrated axis geometry and last saved gantry position for autonomous runs."""
+    log = logger or logging.getLogger("gantry.main")
+    if axis_cal_path.exists() and position_path.exists():
+        cal = AxisCalibrationData.load(axis_cal_path)
+        init_pos = load_gantry_position(position_path)
+        scaled_cfg = apply_calibration_to_config(base_config, cal)
+        log.info(
+            "Loaded axis calibration from %s (workspace X=[%.1f..%.1f], Y=[%.1f..%.1f], Z=[%.1f..%.1f], dirs=%s) "
+            "and initial position %s from %s.",
+            axis_cal_path,
+            scaled_cfg.workspace.x_min,
+            scaled_cfg.workspace.x_max,
+            scaled_cfg.workspace.y_min,
+            scaled_cfg.workspace.y_max,
+            scaled_cfg.workspace.z_min,
+            scaled_cfg.workspace.z_max,
+            cal.axis_directions,
+            init_pos,
+            position_path,
+        )
+        return (
+            scaled_cfg,
+            cal.axis_directions,
+            init_pos,
+            lambda pos: save_gantry_position(pos, position_path),
+            cal,
+        )
+
+    missing = []
+    if not axis_cal_path.exists():
+        missing.append(str(axis_cal_path))
+    if not position_path.exists():
+        missing.append(str(position_path))
+
+    if allow_uncalibrated:
+        log.warning(
+            "Running uncalibrated at (0, 0, 0) (--allow-uncalibrated); missing: %s",
+            ", ".join(missing),
+        )
+        return (base_config, (1, 1, 1), Point3D(0.0, 0.0, 0.0), None, None)
+
+    raise FileNotFoundError(
+        f"Gantry is not calibrated (missing: {', '.join(missing)}). "
+        f"Please calibrate first by running: python pi/axis_calibration.py --port {base_config.grbl.port}"
+    )
+
+
+def handle_limit_switch_intervention(
+    grbl: BaseGrblController,
+    *,
+    manage_hard_limits: bool = True,
+    from_alarm_exc: Optional[GrblAlarmError] = None,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Halt on limit-switch trigger, persist stopped position, and wait for manual intervention.
+
+    Returns True if the operator cleared/unlocked the fault and requested ``resume``,
+    or False if the operator chose ``abort`` / ``quit``.
+    """
+    log = logger or logging.getLogger("gantry.main")
+    if from_alarm_exc is not None:
+        log.error("Limit switch alarm triggered: %s", from_alarm_exc)
+        try:
+            grbl.soft_reset()
+        except GrblError as reset_exc:
+            log.warning("Soft reset during alarm handling raised: %s", reset_exc)
+
+    try:
+        status = grbl.get_detailed_status()
+    except GrblAlarmError:
+        grbl.soft_reset()
+        status = grbl.get_detailed_status()
+
+    pins_desc = (
+        ", ".join(f"{ax} ({LIMIT_SWITCH_PINS[ax.lower()]})" for ax in status.limit_pins)
+        or "none"
+    )
+    print_fn("\n=== LIMIT SWITCH / ALARM STOP — MANUAL INTERVENTION REQUIRED ===")
+    print_fn(f"State    : {status.state}")
+    print_fn(f"Switches : {pins_desc}")
+    print_fn(f"Position : {status.position} (saved to gantry position file)")
+    print_fn(
+        "Commands : 'pos' / 'limits' | 'backoff <x|y|z> <+/-mm>' (<= 10 mm) | "
+        "'unlock' | 'resume' | 'abort'"
+    )
+
+    while True:
+        try:
+            raw = input_fn("intervention> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print_fn("\nIntervention aborted; current position remains saved.")
+            return False
+
+        if not raw:
+            continue
+        tokens = raw.split()
+        cmd = tokens[0].lower()
+
+        if cmd in ("abort", "quit", "q", "exit"):
+            print_fn("Aborting run; current position remains saved.")
+            return False
+
+        if cmd in ("pos", "status", "limits", "lim", "?"):
+            try:
+                cur = grbl.get_detailed_status()
+            except GrblAlarmError:
+                grbl.soft_reset()
+                cur = grbl.get_detailed_status()
+            active = (
+                ", ".join(f"{ax} ({LIMIT_SWITCH_PINS[ax.lower()]})" for ax in cur.limit_pins)
+                or "CLEAR"
+            )
+            print_fn(f"State={cur.state} | Pos={cur.position} | Switches={active}")
+            continue
+
+        if cmd == "backoff":
+            if len(tokens) != 3 or tokens[1].lower() not in ("x", "y", "z"):
+                print_fn("Usage: backoff <x|y|z> <delta_mm> (e.g. 'backoff x -5')")
+                continue
+            axis = tokens[1].lower()
+            try:
+                delta = float(tokens[2])
+            except ValueError:
+                print_fn("Invalid backoff distance.")
+                continue
+            if delta == 0.0 or abs(delta) > 10.0:
+                print_fn("Backoff delta must be non-zero and <= 10.0 mm.")
+                continue
+
+            dx = delta if axis == "x" else 0.0
+            dy = delta if axis == "y" else 0.0
+            dz = delta if axis == "z" else 0.0
+            if manage_hard_limits:
+                grbl.send_command("$21=0")
+            try:
+                cur = grbl.get_detailed_status()
+                if cur.state == "Alarm":
+                    grbl.send_command("$X")
+                grbl.ensure_modal_state()
+                grbl.move_relative(dx=dx, dy=dy, dz=dz, wait=True, enforce_bounds=False)
+            finally:
+                if manage_hard_limits:
+                    try:
+                        grbl.send_command("$21=1")
+                    except GrblAlarmError:
+                        grbl.soft_reset()
+
+            post = grbl.get_detailed_status()
+            active = (
+                ", ".join(f"{ax} ({LIMIT_SWITCH_PINS[ax.lower()]})" for ax in post.limit_pins)
+                or "CLEAR"
+            )
+            print_fn(f"Backoff complete. State={post.state} | Pos={post.position} | Switches={active}")
+            continue
+
+        if cmd == "unlock":
+            cur = grbl.get_detailed_status()
+            if cur.limit_pins:
+                print_fn(
+                    f"Refused: switch(es) still triggered ({', '.join(cur.limit_pins)}). "
+                    "Use 'backoff <axis> <mm>' or clear physically first."
+                )
+                continue
+            grbl.send_command("$X")
+            grbl.ensure_modal_state()
+            post = grbl.get_detailed_status()
+            print_fn(f"Unlocked. State={post.state} | Pos={post.position}")
+            continue
+
+        if cmd in ("resume", "continue"):
+            cur = grbl.get_detailed_status()
+            if cur.limit_pins:
+                print_fn(
+                    f"Cannot resume: limit switch(es) still triggered ({', '.join(cur.limit_pins)})."
+                )
+                continue
+            if cur.state != "Idle":
+                print_fn(f"Cannot resume while GRBL state is {cur.state!r}; run 'unlock' first.")
+                continue
+            return True
+
+        print_fn(
+            f"Unknown command {raw!r}. Use 'pos', 'backoff <axis> <mm>', 'unlock', 'resume', or 'abort'."
+        )
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Main controller prototype for 3-axis GRBL gantry + OpenCV red object sorting."
@@ -257,6 +481,31 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--camera", type=int, default=0, help="Fixed camera index for OpenCV (default: 0)")
     parser.add_argument("--image", default=None, help="Load a static image file instead of opening a live camera")
     parser.add_argument("--calibration", default=None, help="Path to camera homography calibration.json")
+    parser.add_argument(
+        "--axis-calibration",
+        default=str(DEFAULT_AXIS_CALIBRATION_FILE),
+        help="Path to axis_calibration.json (default: pi/axis_calibration.json)",
+    )
+    parser.add_argument(
+        "--position-file",
+        default=str(DEFAULT_POSITION_FILE),
+        help="Path to persisted gantry_position.json (default: pi/gantry_position.json)",
+    )
+    parser.add_argument(
+        "--allow-uncalibrated",
+        action="store_true",
+        help="Allow running uncalibrated at (0, 0, 0) for hardware-free simulation",
+    )
+    parser.add_argument(
+        "--invert-limits",
+        action="store_true",
+        help="Set GRBL $5=1 for NC/active-HIGH limit switches (default: $5=0)",
+    )
+    parser.add_argument(
+        "--no-hard-limits",
+        action="store_true",
+        help="Leave GRBL $5/$21 unchanged instead of arming hard limits ($21=1)",
+    )
     parser.add_argument(
         "--simulate-camera",
         action="store_true",
@@ -289,30 +538,90 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    input_fn: Callable[[str], str] = input,
+    print_fn: Callable[[str], None] = print,
+) -> int:
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     logger = logging.getLogger("gantry.main")
-    config = _build_config_from_args(args)
+    base_config = _build_config_from_args(args)
+
+    try:
+        config, axis_directions, initial_position, pos_cb, _ = load_calibrated_runtime(
+            base_config,
+            Path(args.axis_calibration),
+            Path(args.position_file),
+            allow_uncalibrated=args.allow_uncalibrated,
+            logger=logger,
+        )
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        print_fn(f"Error: {exc}")
+        return 1
 
     scan_fn = _make_scan_function(args, config, logger)
     drop_planner = DropGridPlanner(config.drop_grid, config.workspace)
     gripper = GripperController(dwell_s=config.gripper_dwell_s)
     grbl: BaseGrblController = (
-        MockGrblController(config.grbl, config.workspace)
+        MockGrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
         if args.dry_run
-        else GrblController(config.grbl, config.workspace)
+        else GrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
     )
 
     with grbl:
-        grbl.initialize(
-            home=args.home,
-            unlock=args.unlock,
-            configure_grbl_limits=args.configure_grbl,
-        )
+        try:
+            grbl.initialize(
+                home=args.home,
+                unlock=args.unlock,
+                configure_grbl_limits=args.configure_grbl,
+                allow_alarm=True,
+            )
+        except (GrblAlarmError, GrblError):
+            grbl.soft_reset()
+            grbl.initialize(
+                home=args.home,
+                unlock=args.unlock,
+                configure_grbl_limits=args.configure_grbl,
+                allow_alarm=True,
+            )
+
+        if not args.no_hard_limits:
+            try:
+                grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+            except (GrblAlarmError, GrblError):
+                grbl.soft_reset()
+                grbl.configure_hard_limits(enable=True, invert_pins=args.invert_limits)
+
+        startup_status = grbl.get_detailed_status()
+        if startup_status.state == "Alarm" or startup_status.limit_pins:
+            resumed = handle_limit_switch_intervention(
+                grbl,
+                manage_hard_limits=not args.no_hard_limits,
+                input_fn=input_fn,
+                print_fn=print_fn,
+                logger=logger,
+            )
+            if not resumed:
+                return 2
+
         orchestrator = GantryOrchestrator(
             config=config,
             grbl=grbl,
@@ -321,13 +630,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             logger=logger,
         )
 
-        if args.rescan:
-            orchestrator.run_closed_loop_rescan(scan_fn)
-        else:
-            orchestrator.park_for_scan()
-            detections = scan_fn()
-            orchestrator.run_single_scan(detections)
-            orchestrator.park_for_scan()
+        while True:
+            try:
+                if args.rescan:
+                    orchestrator.run_closed_loop_rescan(scan_fn)
+                else:
+                    orchestrator.park_for_scan()
+                    detections = scan_fn()
+                    orchestrator.run_single_scan(detections)
+                    orchestrator.park_for_scan()
+                break
+            except GrblAlarmError as exc:
+                resumed = handle_limit_switch_intervention(
+                    grbl,
+                    manage_hard_limits=not args.no_hard_limits,
+                    from_alarm_exc=exc,
+                    input_fn=input_fn,
+                    print_fn=print_fn,
+                    logger=logger,
+                )
+                if not resumed:
+                    return 2
+                logger.info("Resuming gantry controller after manual limit-switch intervention.")
 
     return 0
 

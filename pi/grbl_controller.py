@@ -7,7 +7,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 try:
     import serial
@@ -43,8 +43,12 @@ def _parse_alarm_code(line: str) -> Optional[int]:
 _POS_FIELD_RE = re.compile(
     r"(MPos|WPos):([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)"
 )
+_WCO_FIELD_RE = re.compile(
+    r"WCO:([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?),([-+]?\d+(?:\.\d+)?)"
+)
 _PIN_FIELD_RE = re.compile(r"Pn:([A-Za-z]+)")
 _SETTING_LINE_RE = re.compile(r"^\$(\d+)=(.+)$")
+_G1_AXIS_RE = re.compile(r"\b([XYZ])([-+]?\d+(?:\.\d+)?)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,7 @@ class GrblStatus:
     position: Optional[Point3D]
     coord_label: str
     pins: FrozenSet[str] = frozenset()
+    wco: Optional[Point3D] = None
     raw_report: str = ""
 
     @property
@@ -76,6 +81,7 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
     pos: Optional[Point3D] = None
     coord_label = ""
     pins: FrozenSet[str] = frozenset()
+    wco: Optional[Point3D] = None
 
     for field in parts[1:]:
         if pos is None:
@@ -88,6 +94,15 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
                     float(pos_match.group(4)),
                 )
                 continue
+        if wco is None:
+            wco_match = _WCO_FIELD_RE.fullmatch(field)
+            if wco_match:
+                wco = Point3D(
+                    float(wco_match.group(1)),
+                    float(wco_match.group(2)),
+                    float(wco_match.group(3)),
+                )
+                continue
         pin_match = _PIN_FIELD_RE.fullmatch(field)
         if pin_match:
             pins = frozenset(pin_match.group(1).upper())
@@ -97,6 +112,7 @@ def parse_grbl_status_full(report: str) -> GrblStatus:
         position=pos,
         coord_label=coord_label,
         pins=pins,
+        wco=wco,
         raw_report=cleaned,
     )
 
@@ -119,13 +135,34 @@ class BaseGrblController(ABC):
         grbl_config: GrblConfig,
         workspace: BoundingBox3D,
         logger: Optional[logging.Logger] = None,
+        *,
+        axis_directions: Tuple[int, int, int] = (1, 1, 1),
+        initial_position: Optional[Point3D] = None,
+        position_callback: Optional[Callable[[Point3D], None]] = None,
     ) -> None:
         self.grbl_config = grbl_config
         self.workspace = workspace
         self.logger = logger or logging.getLogger("gantry.grbl")
-        self._current_x: float = 0.0
-        self._current_y: float = 0.0
-        self._current_z: float = 0.0
+
+        if len(axis_directions) != 3 or any(
+            isinstance(d, bool) or d not in (1, -1) for d in axis_directions
+        ):
+            raise ValueError(
+                f"axis_directions must be a 3-tuple of +1 or -1, got {axis_directions!r}."
+            )
+        self.axis_directions: Tuple[int, int, int] = (
+            int(axis_directions[0]),
+            int(axis_directions[1]),
+            int(axis_directions[2]),
+        )
+        init_pos = initial_position if initial_position is not None else Point3D(0.0, 0.0, 0.0)
+        self._anchor_logical: Point3D = init_pos
+        self._anchor_mpos: Point3D = Point3D(0.0, 0.0, 0.0)
+        self._last_wco: Point3D = Point3D(0.0, 0.0, 0.0)
+        self._current_x: float = float(init_pos.x)
+        self._current_y: float = float(init_pos.y)
+        self._current_z: float = float(init_pos.z)
+        self._position_callback: Optional[Callable[[Point3D], None]] = position_callback
 
         if grbl_config.feed_rate_mm_min <= 0:
             raise ValueError("GRBL feed_rate_mm_min must be positive.")
@@ -135,6 +172,64 @@ class BaseGrblController(ABC):
                 f"max axis speed limit {grbl_config.max_feed_rate_mm_min} mm/min "
                 f"({grbl_config.max_axis_speed_mm_s} mm/s)."
             )
+
+    def _notify_position(self) -> None:
+        if self._position_callback is not None:
+            self._position_callback(
+                Point3D(
+                    round(self._current_x, 3),
+                    round(self._current_y, 3),
+                    round(self._current_z, 3),
+                )
+            )
+
+    def raw_mpos_to_logical(self, raw_mpos: Point3D) -> Point3D:
+        """Convert raw GRBL MPos coordinates to calibrated logical workspace coordinates."""
+        dx, dy, dz = self.axis_directions
+        return Point3D(
+            self._anchor_logical.x + dx * (raw_mpos.x - self._anchor_mpos.x),
+            self._anchor_logical.y + dy * (raw_mpos.y - self._anchor_mpos.y),
+            self._anchor_logical.z + dz * (raw_mpos.z - self._anchor_mpos.z),
+        )
+
+    def logical_to_raw_wpos(self, logical: Point3D) -> Point3D:
+        """Convert logical workspace coordinates to raw GRBL WPos target coordinates."""
+        dx, dy, dz = self.axis_directions
+        raw_mpos_x = self._anchor_mpos.x + dx * (logical.x - self._anchor_logical.x)
+        raw_mpos_y = self._anchor_mpos.y + dy * (logical.y - self._anchor_logical.y)
+        raw_mpos_z = self._anchor_mpos.z + dz * (logical.z - self._anchor_logical.z)
+        return Point3D(
+            raw_mpos_x - self._last_wco.x,
+            raw_mpos_y - self._last_wco.y,
+            raw_mpos_z - self._last_wco.z,
+        )
+
+    def _extract_raw_mpos(self, parsed: GrblStatus) -> Optional[Point3D]:
+        if parsed.wco is not None:
+            self._last_wco = parsed.wco
+        if parsed.position is None:
+            return None
+        if parsed.coord_label.startswith("WPos"):
+            return Point3D(
+                parsed.position.x + self._last_wco.x,
+                parsed.position.y + self._last_wco.y,
+                parsed.position.z + self._last_wco.z,
+            )
+        return parsed.position
+
+    def reanchor_logical_position(
+        self,
+        logical_pos: Point3D,
+        raw_mpos: Optional[Point3D] = None,
+    ) -> None:
+        """Update the logical<->raw MPos anchor and notify the position persistence callback."""
+        self._anchor_logical = logical_pos
+        if raw_mpos is not None:
+            self._anchor_mpos = raw_mpos
+        self._current_x = float(logical_pos.x)
+        self._current_y = float(logical_pos.y)
+        self._current_z = float(logical_pos.z)
+        self._notify_position()
 
     @abstractmethod
     def connect(self) -> None:
@@ -153,16 +248,47 @@ class BaseGrblController(ABC):
         """Block until GRBL finishes executing all buffered motion and reports Idle."""
 
     @abstractmethod
-    def get_status(self) -> Tuple[str, Point3D, str]:
-        """Query current GRBL state and (X, Y, Z) position.
-
-        Returns ``(state, position, coord_label)`` where ``coord_label`` is e.g.
-        ``"MPos"`` or ``"WPos"``.
-        """
+    def get_raw_detailed_status(self) -> GrblStatus:
+        """Query raw GRBL state, raw MPos/WPos position, and input pin states."""
 
     @abstractmethod
+    def feed_hold(self) -> None:
+        """Send GRBL real-time feed hold ('!') immediately."""
+
     def get_detailed_status(self) -> GrblStatus:
-        """Query current GRBL state, (X, Y, Z) position, and input pin states."""
+        """Query current GRBL state, logical (X, Y, Z) position, and input pin states."""
+        raw = self.get_raw_detailed_status()
+        raw_mpos = self._extract_raw_mpos(raw)
+        if raw_mpos is None:
+            logical = Point3D(self._current_x, self._current_y, self._current_z)
+            label = raw.coord_label or "Tracked"
+        else:
+            logical = self.raw_mpos_to_logical(raw_mpos)
+            self._current_x, self._current_y, self._current_z = (
+                logical.x,
+                logical.y,
+                logical.z,
+            )
+            self._notify_position()
+            label = raw.coord_label
+        return GrblStatus(
+            state=raw.state,
+            position=Point3D(
+                round(logical.x, 3),
+                round(logical.y, 3),
+                round(logical.z, 3),
+            ),
+            coord_label=label,
+            pins=raw.pins,
+            wco=raw.wco,
+            raw_report=raw.raw_report,
+        )
+
+    def get_status(self) -> Tuple[str, Point3D, str]:
+        """Query current GRBL state and logical (X, Y, Z) position."""
+        detailed = self.get_detailed_status()
+        assert detailed.position is not None
+        return detailed.state, detailed.position, detailed.coord_label
 
     @abstractmethod
     def soft_reset(self) -> List[str]:
@@ -247,15 +373,16 @@ class BaseGrblController(ABC):
         effective_feed = (
             self.grbl_config.feed_rate_mm_min if feed_rate is None else float(feed_rate)
         )
-        self._validate_target(x, y, z, effective_feed)
+        target = self._validate_target(x, y, z, effective_feed)
+        raw_wpos = self.logical_to_raw_wpos(target)
 
         tokens = ["G1"]
         if x is not None:
-            tokens.append(f"X{x:.3f}")
+            tokens.append(f"X{raw_wpos.x:.3f}")
         if y is not None:
-            tokens.append(f"Y{y:.3f}")
+            tokens.append(f"Y{raw_wpos.y:.3f}")
         if z is not None:
-            tokens.append(f"Z{z:.3f}")
+            tokens.append(f"Z{raw_wpos.z:.3f}")
         tokens.append(f"F{effective_feed:.1f}")
         return " ".join(tokens)
 
@@ -317,8 +444,10 @@ class BaseGrblController(ABC):
             self._current_y = float(y)
         if z is not None:
             self._current_z = float(z)
+        self._notify_position()
         if wait:
             self.wait_for_idle()
+            self.get_detailed_status()
         return cmd
 
     def move_xy(
@@ -376,13 +505,17 @@ class BaseGrblController(ABC):
                 f"Relative target {target} is outside workspace bounds {self.workspace}."
             )
 
+        raw_dx = self.axis_directions[0] * float(dx)
+        raw_dy = self.axis_directions[1] * float(dy)
+        raw_dz = self.axis_directions[2] * float(dz)
+
         tokens = ["G1"]
         if dx != 0.0:
-            tokens.append(f"X{dx:.3f}")
+            tokens.append(f"X{raw_dx:.3f}")
         if dy != 0.0:
-            tokens.append(f"Y{dy:.3f}")
+            tokens.append(f"Y{raw_dy:.3f}")
         if dz != 0.0:
-            tokens.append(f"Z{dz:.3f}")
+            tokens.append(f"Z{raw_dz:.3f}")
         tokens.append(f"F{effective_feed:.1f}")
         cmd = " ".join(tokens)
 
@@ -403,6 +536,7 @@ class BaseGrblController(ABC):
         self._current_x = target.x
         self._current_y = target.y
         self._current_z = target.z
+        self._notify_position()
         if wait:
             self.wait_for_idle()
         return cmd
@@ -410,9 +544,11 @@ class BaseGrblController(ABC):
     def set_work_origin_here(self) -> None:
         """Set the current physical position as work coordinate (0, 0, 0) via G92."""
         self.send_command("G92 X0 Y0 Z0")
-        self._current_x = 0.0
-        self._current_y = 0.0
-        self._current_z = 0.0
+        raw = self.get_raw_detailed_status()
+        raw_mpos = self._extract_raw_mpos(raw)
+        if raw_mpos is not None:
+            self._last_wco = raw_mpos
+        self.reanchor_logical_position(Point3D(0.0, 0.0, 0.0), raw_mpos=raw_mpos)
 
 
 class GrblController(BaseGrblController):
@@ -423,8 +559,19 @@ class GrblController(BaseGrblController):
         grbl_config: GrblConfig,
         workspace: BoundingBox3D,
         logger: Optional[logging.Logger] = None,
+        *,
+        axis_directions: Tuple[int, int, int] = (1, 1, 1),
+        initial_position: Optional[Point3D] = None,
+        position_callback: Optional[Callable[[Point3D], None]] = None,
     ) -> None:
-        super().__init__(grbl_config=grbl_config, workspace=workspace, logger=logger)
+        super().__init__(
+            grbl_config=grbl_config,
+            workspace=workspace,
+            logger=logger,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=position_callback,
+        )
         self._serial = None
 
     def connect(self) -> None:
@@ -559,30 +706,16 @@ class GrblController(BaseGrblController):
                 return line
         raise GrblError("Timed out waiting for GRBL status report ('?').")
 
-    def get_detailed_status(self) -> GrblStatus:
-        """Query live GRBL state, position, and pin states via '?'."""
+    def get_raw_detailed_status(self) -> GrblStatus:
+        """Query live raw GRBL state, raw MPos/WPos, and pin states via '?'."""
         report = self.query_status()
-        parsed = parse_grbl_status_full(report)
-        pos = parsed.position
-        label = parsed.coord_label
-        if pos is None:
-            pos = Point3D(self._current_x, self._current_y, self._current_z)
-            label = label or "Tracked"
-        else:
-            self._current_x, self._current_y, self._current_z = pos.x, pos.y, pos.z
-        return GrblStatus(
-            state=parsed.state,
-            position=pos,
-            coord_label=label,
-            pins=parsed.pins,
-            raw_report=parsed.raw_report,
-        )
+        return parse_grbl_status_full(report)
 
-    def get_status(self) -> Tuple[str, Point3D, str]:
-        """Query live GRBL state and position via '?'."""
-        detailed = self.get_detailed_status()
-        assert detailed.position is not None
-        return detailed.state, detailed.position, detailed.coord_label
+    def feed_hold(self) -> None:
+        """Send GRBL real-time feed hold ('!') immediately."""
+        if self._serial is not None and self._serial.is_open:
+            self._serial.write(b"!")
+            self._serial.flush()
 
     def soft_reset(self, wait_s: float = 0.6, timeout_s: float = 3.5) -> List[str]:
         """Send GRBL real-time Ctrl-X (0x18) soft reset and wait for the startup banner.
@@ -653,6 +786,8 @@ class GrblController(BaseGrblController):
         reset_buf = getattr(self._serial, "reset_input_buffer", None)
         if callable(reset_buf):
             reset_buf()
+        # GRBL soft reset clears G92 work offsets (gc_init) while preserving MPos
+        self._last_wco = Point3D(0.0, 0.0, 0.0)
         return lines
 
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
@@ -690,14 +825,35 @@ class MockGrblController(BaseGrblController):
         grbl_config: GrblConfig,
         workspace: BoundingBox3D,
         logger: Optional[logging.Logger] = None,
+        *,
+        axis_directions: Tuple[int, int, int] = (1, 1, 1),
+        initial_position: Optional[Point3D] = None,
+        position_callback: Optional[Callable[[Point3D], None]] = None,
+        mock_switch_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
     ) -> None:
-        super().__init__(grbl_config=grbl_config, workspace=workspace, logger=logger)
+        super().__init__(
+            grbl_config=grbl_config,
+            workspace=workspace,
+            logger=logger,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=position_callback,
+        )
         self.sent_commands: List[str] = []
         self.connected: bool = False
         self.state: str = "Idle"
         self.active_limit_pins: set[str] = set()
         self.settings: Dict[int, str] = {1: "25", 4: "0", 5: "0", 21: "0", 22: "0"}
         self.soft_reset_count: int = 0
+        self.mock_switch_bounds: Optional[Dict[str, Tuple[float, float]]] = (
+            {k.lower(): (float(v[0]), float(v[1])) for k, v in mock_switch_bounds.items()}
+            if mock_switch_bounds is not None
+            else None
+        )
+        self._raw_mpos_x: float = 0.0
+        self._raw_mpos_y: float = 0.0
+        self._raw_mpos_z: float = 0.0
+        self._modal_relative: bool = False
 
     def connect(self) -> None:
         self.connected = True
@@ -710,6 +866,96 @@ class MockGrblController(BaseGrblController):
     def close(self) -> None:
         self.connected = False
         self.logger.info("[DRY-RUN] Closed mock GRBL controller")
+
+    def _apply_mock_g1(self, command: str) -> None:
+        matches = _G1_AXIS_RE.findall(command)
+        if not matches:
+            return
+        start_raw = {"x": self._raw_mpos_x, "y": self._raw_mpos_y, "z": self._raw_mpos_z}
+        target_raw = dict(start_raw)
+        wco_map = {"x": self._last_wco.x, "y": self._last_wco.y, "z": self._last_wco.z}
+        moved_axes: set[str] = set()
+
+        for axis_char, num_str in matches:
+            ax = axis_char.lower()
+            val = float(num_str)
+            moved_axes.add(ax)
+            if self._modal_relative:
+                target_raw[ax] = start_raw[ax] + val
+            else:
+                target_raw[ax] = val + wco_map[ax]
+
+        if self.mock_switch_bounds is not None:
+            t_min = 1.0
+            tripped_axes: set[str] = set()
+            for ax in moved_axes:
+                bounds = self.mock_switch_bounds.get(ax)
+                if bounds is None:
+                    continue
+                sw_lo, sw_hi = bounds
+                s = start_raw[ax]
+                e = target_raw[ax]
+                delta = e - s
+                if e <= sw_lo + 1e-9:
+                    t = 0.0 if abs(delta) < 1e-9 else max(0.0, min(1.0, (sw_lo - s) / delta))
+                    if t < t_min - 1e-9:
+                        t_min = t
+                        tripped_axes = {ax}
+                    elif abs(t - t_min) <= 1e-9:
+                        tripped_axes.add(ax)
+                elif e >= sw_hi - 1e-9:
+                    t = 0.0 if abs(delta) < 1e-9 else max(0.0, min(1.0, (sw_hi - s) / delta))
+                    if t < t_min - 1e-9:
+                        t_min = t
+                        tripped_axes = {ax}
+                    elif abs(t - t_min) <= 1e-9:
+                        tripped_axes.add(ax)
+
+            for ax in moved_axes:
+                new_val = start_raw[ax] + t_min * (target_raw[ax] - start_raw[ax])
+                bounds = self.mock_switch_bounds.get(ax)
+                if bounds is not None and ax in tripped_axes:
+                    sw_lo, sw_hi = bounds
+                    if new_val <= sw_lo + 1e-6:
+                        new_val = sw_lo
+                    elif new_val >= sw_hi - 1e-6:
+                        new_val = sw_hi
+                target_raw[ax] = new_val
+
+            self._raw_mpos_x = target_raw["x"]
+            self._raw_mpos_y = target_raw["y"]
+            self._raw_mpos_z = target_raw["z"]
+
+            for ax in moved_axes:
+                bounds = self.mock_switch_bounds.get(ax)
+                if bounds is None:
+                    continue
+                sw_lo, sw_hi = bounds
+                if ax in tripped_axes or target_raw[ax] <= sw_lo + 1e-6 or target_raw[ax] >= sw_hi - 1e-6:
+                    self.active_limit_pins.add(ax.upper())
+                else:
+                    self.active_limit_pins.discard(ax.upper())
+
+            if tripped_axes and self.settings.get(21) == "1":
+                logical = self.raw_mpos_to_logical(
+                    Point3D(self._raw_mpos_x, self._raw_mpos_y, self._raw_mpos_z)
+                )
+                self._current_x, self._current_y, self._current_z = (
+                    logical.x,
+                    logical.y,
+                    logical.z,
+                )
+                self._notify_position()
+                self.state = "Alarm"
+                raise GrblAlarmError(
+                    f"GRBL entered alarm state on '{command}': ALARM:1",
+                    alarm_code=1,
+                    raw_line="ALARM:1",
+                )
+        else:
+            self._raw_mpos_x = target_raw["x"]
+            self._raw_mpos_y = target_raw["y"]
+            self._raw_mpos_z = target_raw["z"]
 
     def send_command(self, command: str, timeout_s: Optional[float] = None) -> str:
         if not self.connected:
@@ -731,6 +977,18 @@ class MockGrblController(BaseGrblController):
                 self.state = "Idle"
             elif upper == "$SLP":
                 self.state = "Sleep"
+            elif upper == "G91":
+                self._modal_relative = True
+            elif upper == "G90":
+                self._modal_relative = False
+            elif upper.startswith("G92"):
+                self._last_wco = Point3D(
+                    self._raw_mpos_x,
+                    self._raw_mpos_y,
+                    self._raw_mpos_z,
+                )
+            elif upper.startswith("G1 ") or upper == "G1":
+                self._apply_mock_g1(cleaned)
         return "ok"
 
     def read_settings(self) -> Dict[int, str]:
@@ -740,12 +998,19 @@ class MockGrblController(BaseGrblController):
         self.logger.info("[DRY-RUN] GRBL >> $$")
         return dict(self.settings)
 
+    def feed_hold(self) -> None:
+        if self.connected:
+            self.sent_commands.append("!")
+            self.logger.info("[DRY-RUN] GRBL >> ! (feed hold)")
+
     def soft_reset(self) -> List[str]:
         if not self.connected:
             raise GrblError("Mock GRBL controller is not connected.")
         self.soft_reset_count += 1
         self.sent_commands.append("<CTRL-X>")
         self.logger.warning("[DRY-RUN] GRBL soft reset (Ctrl-X)")
+        self._modal_relative = False
+        self._last_wco = Point3D(0.0, 0.0, 0.0)
         if self.active_limit_pins and self.settings.get(21) == "1":
             self.state = "Alarm"
             return [
@@ -763,20 +1028,16 @@ class MockGrblController(BaseGrblController):
     def wait_for_idle(self, timeout_s: Optional[float] = None) -> None:
         self.logger.debug("[DRY-RUN] GRBL state: %s", self.state)
 
-    def get_detailed_status(self) -> GrblStatus:
+    def get_raw_detailed_status(self) -> GrblStatus:
         pos = Point3D(
-            round(self._current_x, 3),
-            round(self._current_y, 3),
-            round(self._current_z, 3),
+            round(self._raw_mpos_x, 3),
+            round(self._raw_mpos_y, 3),
+            round(self._raw_mpos_z, 3),
         )
         return GrblStatus(
             state=self.state,
             position=pos,
             coord_label="MPos (simulated)",
             pins=frozenset(self.active_limit_pins),
+            wco=self._last_wco,
         )
-
-    def get_status(self) -> Tuple[str, Point3D, str]:
-        detailed = self.get_detailed_status()
-        assert detailed.position is not None
-        return detailed.state, detailed.position, detailed.coord_label

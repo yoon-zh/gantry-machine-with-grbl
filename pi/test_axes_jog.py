@@ -16,13 +16,20 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
-from config import GantryConfig
+from axis_calibration import (
+    AxisCalibrationData,
+    DEFAULT_AXIS_CALIBRATION_FILE,
+    DEFAULT_POSITION_FILE,
+    load_gantry_position,
+    save_gantry_position,
+)
+from config import GantryConfig, Point3D
 from grbl_controller import (
     BaseGrblController,
     GrblAlarmError,
@@ -116,6 +123,7 @@ class AxisJogSession:
         limit_sides: Optional[Dict[str, int]] = None,
         invert_limits: bool = False,
         manage_hard_limits: bool = True,
+        axis_calibration: Optional[AxisCalibrationData] = None,
     ) -> None:
         if step_mm <= 0:
             raise ValueError("step_mm must be positive.")
@@ -130,6 +138,7 @@ class AxisJogSession:
         self.enforce_bounds = enforce_bounds
         self.invert_limits = bool(invert_limits)
         self.manage_hard_limits = bool(manage_hard_limits)
+        self.axis_calibration = axis_calibration
         self._configured_limit_sides: Dict[str, int] = dict(limit_sides or {})
         self._blocked_dir: Dict[str, int] = {}
         self._saved_idle_delay_ms: int = DEFAULT_IDLE_LOCK_TIME_MS
@@ -161,8 +170,8 @@ class AxisJogSession:
         bound_note = ""
         if not ws.contains(pos):
             bound_note = (
-                f" [WARNING: outside workspace 0..{ws.x_max:.0f} x "
-                f"0..{ws.y_max:.0f} x 0..{ws.z_max:.0f} mm]"
+                f" [WARNING: outside workspace {ws.x_min:.0f}..{ws.x_max:.0f} x "
+                f"{ws.y_min:.0f}..{ws.y_max:.0f} x {ws.z_min:.0f}..{ws.z_max:.0f} mm]"
             )
         return (
             f"State={current.state} | {current.coord_label}: "
@@ -418,6 +427,18 @@ class AxisJogSession:
                     f"(max {MAX_BACKOFF_STEP_MM:.0f} mm) in the away direction."
                 )
 
+        soft_limit_warning = ""
+        if self.axis_calibration is not None and not self.enforce_bounds and status.position is not None:
+            ax_cal = self.axis_calibration.axes[axis]
+            predicted = getattr(status.position, axis) + float(delta)
+            if predicted < ax_cal.min_mm - 1e-6 or predicted > ax_cal.max_mm + 1e-6:
+                soft_limit_warning = (
+                    f"WARNING: Target {axis.upper()}={predicted:.3f} mm is beyond calibrated limits "
+                    f"[{ax_cal.min_mm:.1f}, {ax_cal.max_mm:.1f}] mm "
+                    f"(switches at {ax_cal.switch_min_mm:.1f} / {ax_cal.switch_max_mm:.1f} mm). "
+                    "Allowing move.\n"
+                )
+
         dx = delta if axis == "x" else 0.0
         dy = delta if axis == "y" else 0.0
         dz = delta if axis == "z" else 0.0
@@ -441,6 +462,7 @@ class AxisJogSession:
             if was_triggered and axis.upper() not in post_status.limit_pins:
                 self._blocked_dir.pop(axis, None)
                 return (
+                    f"{soft_limit_warning}"
                     f"Limit switch {axis.upper()} ({pin}) disengaged (release ALARM:1 cleared "
                     f"via soft reset). Switch is now CLEAR; run 'unlock' to resume normal jogging.\n"
                     f"{self.format_position(post_status)}"
@@ -450,6 +472,7 @@ class AxisJogSession:
             self._blocked_dir[axis] = tripped_dir
             safe_sign = "-" if tripped_dir > 0 else "+"
             return (
+                f"{soft_limit_warning}"
                 f"HARD LIMIT TRIGGERED (ALARM:1) while moving {axis.upper()} by {delta:+.3f} mm "
                 f"({pin})! Motors halted and GRBL soft-reset to Alarm lock. Further "
                 f"{'+' if tripped_dir > 0 else '-'}{axis.upper()} moves are blocked until cleared.\n"
@@ -459,7 +482,11 @@ class AxisJogSession:
 
         post_status = self.grbl.get_detailed_status()
         self._sync_blocked_dirs(post_status)
-        return f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd})\n{self.format_position(post_status)}"
+        return (
+            f"{soft_limit_warning}"
+            f"Moved {axis.upper()} by {delta:+.3f} mm ({cmd})\n"
+            f"{self.format_position(post_status)}"
+        )
 
     def _execute_backoff(self, axis: str, delta: float) -> str:
         """Perform a bounded backoff move off a triggered limit switch, even from Alarm."""
@@ -574,6 +601,11 @@ class AxisJogSession:
             return True, f"Sent GRBL soft reset (Ctrl-X).\n{self.format_position()}"
 
         if cmd == "zero":
+            if self.axis_calibration is not None and tokens[1:] != ["--force"]:
+                return True, (
+                    "Refusing 'zero' while calibrated (would reset calibrated position memory). "
+                    "Run 'zero --force' to override."
+                )
             self.grbl.set_work_origin_here()
             return True, f"Work origin set to (0, 0, 0) via G92.\n{self.format_position()}"
 
@@ -685,11 +717,67 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional switch side per axis, e.g. 'x:-,y:-,z:+' (blocks moving into a triggered switch)",
     )
+    parser.add_argument(
+        "--axis-calibration",
+        default=str(DEFAULT_AXIS_CALIBRATION_FILE),
+        help="Path to axis_calibration.json (default: pi/axis_calibration.json)",
+    )
+    parser.add_argument(
+        "--position-file",
+        default=str(DEFAULT_POSITION_FILE),
+        help="Path to persisted gantry_position.json (default: pi/gantry_position.json)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Simulate jogs without opening serial hardware")
     parser.add_argument("--home", action="store_true", help="Run GRBL homing cycle ($H) on startup")
     parser.add_argument("--unlock", action="store_true", help="Send GRBL alarm unlock ($X) on startup")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return parser.parse_args(argv)
+
+
+def load_jog_runtime(
+    base_config: GantryConfig,
+    axis_cal_path: Path,
+    position_path: Path,
+) -> Tuple[
+    GantryConfig,
+    Optional[AxisCalibrationData],
+    Tuple[int, int, int],
+    Point3D,
+    Optional[Callable[[Point3D], None]],
+    Optional[str],
+]:
+    """Load calibration + initial position if available; otherwise warn and use origin defaults."""
+    if axis_cal_path.exists() and position_path.exists():
+        axis_cal = AxisCalibrationData.load(axis_cal_path)
+        init_pos = load_gantry_position(position_path)
+        updated_cfg = replace(base_config, workspace=axis_cal.workspace)
+        return (
+            updated_cfg,
+            axis_cal,
+            axis_cal.axis_directions,
+            init_pos,
+            lambda pos: save_gantry_position(pos, position_path),
+            None,
+        )
+
+    missing_parts = []
+    if not axis_cal_path.exists():
+        missing_parts.append(str(axis_cal_path))
+    if not position_path.exists():
+        missing_parts.append(str(position_path))
+    warning = (
+        f"WARNING: Machine is NOT calibrated (missing: {', '.join(missing_parts)}). "
+        "Starting uncalibrated at origin (0, 0, 0) with default directions (+1, +1, +1). "
+        "Run 'python pi/axis_calibration.py' to calibrate axes."
+    )
+    return (
+        base_config,
+        None,
+        (1, 1, 1),
+        Point3D(0.0, 0.0, 0.0),
+        None,
+        warning,
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -702,15 +790,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     limit_sides = parse_limit_sides(args.limit_side)
 
     base = GantryConfig()
-    config = replace(
+    base = replace(
         base,
         grbl=replace(base.grbl, port=args.port, baud_rate=args.baud),
     )
+    config, axis_cal, axis_directions, initial_position, pos_cb, cal_warning = load_jog_runtime(
+        base,
+        Path(args.axis_calibration),
+        Path(args.position_file),
+    )
 
     grbl: BaseGrblController = (
-        MockGrblController(config.grbl, config.workspace)
+        MockGrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
         if args.dry_run
-        else GrblController(config.grbl, config.workspace)
+        else GrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
     )
 
     with grbl:
@@ -743,9 +848,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             limit_sides=limit_sides,
             invert_limits=args.invert_limits,
             manage_hard_limits=not args.no_hard_limits,
+            axis_calibration=axis_cal,
         )
 
         print("\n=== Gantry Axis Jog & Direction Test (+/-1 mm) ===")
+        if cal_warning:
+            print(cal_warning)
+        elif axis_cal is not None:
+            print(
+                f"Calibrated  : X=[{axis_cal.axes['x'].min_mm:.1f}..{axis_cal.axes['x'].max_mm:.1f}] (dir {axis_cal.axes['x'].direction:+d}), "
+                f"Y=[{axis_cal.axes['y'].min_mm:.1f}..{axis_cal.axes['y'].max_mm:.1f}] (dir {axis_cal.axes['y'].direction:+d}), "
+                f"Z=[{axis_cal.axes['z'].min_mm:.1f}..{axis_cal.axes['z'].max_mm:.1f}] (dir {axis_cal.axes['z'].direction:+d}) | "
+                f"Initial={initial_position}"
+            )
         print("Limit Pins  : X=D10, Y=D11, Z=D12 (CPU_MAP_2560_INITIAL)")
         print("Enable Pin  : D13 (CPU_MAP_2560_INITIAL, Mega 'L' LED)")
         if limit_cfg is not None:

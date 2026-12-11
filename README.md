@@ -75,11 +75,30 @@ Under the default `CPU_MAP_2560_INITIAL` configuration in `grbl-Mega-1.1f.201708
 
 Every script supports `--dry-run` so you can test command flows without connecting the Arduino Mega. Replace `COM3` with your serial port (e.g. `/dev/ttyACM0` on Raspberry Pi).
 
-### Step 1: Verify Axis Directions & Limit Switches (`pi/test_axes_jog.py`)
-Use this script first to verify limit switches (`X` -> `D10`, `Y` -> `D11`, `Z` -> `D12` per `CPU_MAP_2560_INITIAL`), confirm each axis starts at the expected position, and check that `+1 mm` moves in the expected positive direction for `X`, `Y`, and `Z`:
+### Step 1: Calibrate Axis Directions & Travel Limits (`pi/axis_calibration.py`)
+Run the manual axis calibration wizard before autonomous operation to determine `+`/`-` axis polarity and physical switch-to-switch travel on `X` (`D10`), `Y` (`D11`), and `Z` (`D12`) with a `10 mm` backoff safety tolerance:
 
 ```bash
-# Real hardware (automatically sets GRBL $5=0 for SN04-N NPN-NO active-LOW sensors and $21=1 hard limits)
+# Real hardware (interactive wizard: verify direction, seek min/max switches, back off 10 mm)
+python pi/axis_calibration.py --port COM3
+
+# Manual REPL mode (jog and seek switches manually)
+python pi/axis_calibration.py --port COM3 --repl
+
+# Dry-run without Arduino Mega (simulates 260 x 180 x 90 mm switch-to-switch travel)
+python pi/axis_calibration.py --dry-run
+```
+
+This writes two machine-local files:
+- `pi/axis_calibration.json` — calibrated axis directions (`+1`/`-1`), usable `[0, travel - 20] mm` bounds, and physical switch positions (`-10 mm` and `max + 10 mm`).
+- `pi/gantry_position.json` — the gantry's current `(X, Y, Z)` logical position, automatically updated during moves and restored across power cycles.
+
+### Step 2: Verify Axis Directions & Limit Switches (`pi/test_axes_jog.py`)
+Use this script to manually jog, check limit switches (`X` -> `D10`, `Y` -> `D11`, `Z` -> `D12` per `CPU_MAP_2560_INITIAL`), and verify calibrated bounds and initial position:
+
+```bash
+# Real hardware (automatically loads pi/axis_calibration.json & pi/gantry_position.json if present;
+# otherwise warns and starts uncalibrated at origin (0, 0, 0))
 python pi/test_axes_jog.py --port COM3
 
 # Optional: specify which side each limit switch sits on (blocks driving deeper into a triggered switch)
@@ -90,6 +109,8 @@ python pi/test_axes_jog.py --port COM3 --limit-side x:-,y:-,z:+
 # Dry-run without Arduino Mega
 python pi/test_axes_jog.py --dry-run
 ```
+
+If calibrated and you jog past `[0, max]` into the `10 mm` tolerance zone, `pi/test_axes_jog.py` prints a soft-limit warning and allows the move; if the physical switch triggers (`ALARM:1`), GRBL halts in Alarm lock and updates `pi/gantry_position.json` to the stopped position.
 
 Interactive commands at `jog> `:
 - `+x` / `-x` (or `x +1` / `x -1`) — add or subtract `1 mm` on X
@@ -107,7 +128,7 @@ Interactive commands at `jog> `:
 
 > **Tip:** If an axis moves opposite to the expected positive direction when sent `+1 mm`, invert its direction in GRBL with `$3=<mask>` (X = `1`, Y = `2`, Z = `4`; sum values to invert multiple axes).
 
-### Step 2: Test the Pneumatic Gripper (`pi/test_gripper.py`)
+### Step 3: Test the Pneumatic Gripper (`pi/test_gripper.py`)
 Use this standalone script to test opening and closing the solenoid valve on Arduino Mega **Digital Pin 8 (`D8`)** via GRBL `M8`/`M9` commands before integrating it into the main controller:
 
 ```bash
@@ -132,15 +153,15 @@ Interactive commands at `gripper> `:
 - `unlock` / `$$` — send GRBL `$X` unlock or print `$$` settings
 - `quit` — de-energize `D8` (`M9`), close serial port, and exit
 
-### Step 3: Test Pick-and-Place Without a Camera (`pi/test_manual_pick_place.py`)
+### Step 4: Test Pick-and-Place Without a Camera (`pi/test_manual_pick_place.py`)
 Type object coordinates in place of the camera while running the exact same main-controller logic (disorganized-zone filtering, nearest-to-origin priority, GRBL `G1 ... F600` moves, placeholder `GRIPPER CLOSE` / `GRIPPER OPEN`, and drop-grid placement):
 
 ```bash
-# Real hardware
+# Real hardware (requires pi/axis_calibration.json & pi/gantry_position.json, or pass --allow-uncalibrated)
 python pi/test_manual_pick_place.py --port COM3
 
 # Dry-run without Arduino Mega
-python pi/test_manual_pick_place.py --dry-run
+python pi/test_manual_pick_place.py --dry-run --allow-uncalibrated
 ```
 
 Interactive commands at `camera> `:
@@ -151,7 +172,7 @@ Interactive commands at `camera> `:
 - `park` / `pos` — move to scan park position or query current GRBL position
 - `quit` — exit
 
-### Step 4: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
+### Step 5: Test Camera Vision, Colors & Lighting (`pi/test_camera_vision.py`)
 Test OpenCV object detection, change target colors, and tune HSV thresholds for your lighting **without** connecting the gantry machine:
 
 ```bash
@@ -170,25 +191,26 @@ Interactive controls:
 - **Click anywhere on the left camera feed:** Inspect the exact pixel `(H, S, V)` and mapped workspace `(X, Y)` mm coordinates.
 - **Hotkeys:** `1` = RED, `2` = GREEN, `3` = BLUE, `4` = YELLOW, `5` = ORANGE, `r` = reset sliders, `p` = print ready-to-paste `VisionConfig` values to terminal, `s` = save snapshot (`pi/vision_snapshot.png`) and HSV JSON (`pi/hsv_tuning.json`), `q` = quit.
 
-### Step 5: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
-Once the fixed camera is mounted above the `200 x 300 mm` bed, run the 4-corner homography calibration tool:
+### Step 6: Calibrate the Fixed Overhead Camera (`pi/calibrate_camera.py`)
+Once axes are calibrated (`pi/axis_calibration.json`) and the fixed camera is mounted above the bed, run the 4-corner homography calibration tool:
 
 ```bash
 python pi/calibrate_camera.py --camera 2
 ```
 
-Click the 4 workspace corners in order: `(0, 0)` -> `(200, 0)` -> `(200, 300)` -> `(0, 300)` mm, then press `Enter` or `Space` to save `pi/calibration.json`.
+Click the 4 workspace corners in order using the calibrated `(x_min, y_min) -> (x_max, y_min) -> (x_max, y_max) -> (x_min, y_max)` limits from `pi/axis_calibration.json` (pass `--allow-uncalibrated` only for uncalibrated `200 x 300 mm` testing), then press `Enter` or `Space` to save `pi/calibration.json`.
 
-### Step 6: Run the Full Main Controller (`pi/main.py`)
+### Step 7: Run the Full Main Controller (`pi/main.py`)
+`pi/main.py` requires `pi/axis_calibration.json` and `pi/gantry_position.json` so it always remembers its position across power cycles (unless `--allow-uncalibrated` is passed for hardware-free simulation). If any limit switch triggers during startup or autonomous motion, it immediately halts GRBL, saves the stopped coordinates to `pi/gantry_position.json`, and opens an `intervention> ` prompt (`pos`, `backoff <axis> <mm>`, `unlock`, `resume`, `abort`) waiting for manual intervention.
 
 ```bash
-# 1. Hardware-free test with simulated OpenCV workspace image
-python pi/main.py --dry-run --simulate-camera
+# 1. Hardware-free test with simulated OpenCV workspace image (uncalibrated demo)
+python pi/main.py --dry-run --simulate-camera --allow-uncalibrated
 
-# 2. Live fixed camera + Arduino Mega (with visual detection preview)
+# 2. Live fixed camera + Arduino Mega (uses pi/axis_calibration.json & pi/gantry_position.json)
 python pi/main.py --port COM3 --camera 0 --show-preview
 
-# 3. Optional one-time GRBL EEPROM speed & travel setup ($110-$112=600, $130-$132=200/300/100)
+# 3. Optional one-time GRBL EEPROM speed & travel setup ($110-$112=600, $130-$132=calibrated max)
 python pi/main.py --port COM3 --camera 0 --configure-grbl
 ```
 

@@ -18,10 +18,21 @@ _PI_DIR = Path(__file__).resolve().parent
 if str(_PI_DIR) not in sys.path:
     sys.path.insert(0, str(_PI_DIR))
 
+from axis_calibration import DEFAULT_AXIS_CALIBRATION_FILE, DEFAULT_POSITION_FILE
 from config import GantryConfig, Point3D
-from grbl_controller import BaseGrblController, GrblController, GrblError, MockGrblController
+from grbl_controller import (
+    BaseGrblController,
+    GrblAlarmError,
+    GrblController,
+    GrblError,
+    MockGrblController,
+)
 from gripper import GripperController
-from main import GantryOrchestrator
+from main import (
+    GantryOrchestrator,
+    handle_limit_switch_intervention,
+    load_calibrated_runtime,
+)
 from planner import DropGridPlanner, filter_disorganized_objects
 
 
@@ -181,6 +192,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--port", default="COM3", help="Serial port for Arduino Mega (e.g. COM3 or /dev/ttyACM0)")
     parser.add_argument("--baud", type=int, default=115200, help="GRBL serial baud rate (default: 115200)")
+    parser.add_argument(
+        "--axis-calibration",
+        default=str(DEFAULT_AXIS_CALIBRATION_FILE),
+        help="Path to axis_calibration.json (default: pi/axis_calibration.json)",
+    )
+    parser.add_argument(
+        "--position-file",
+        default=str(DEFAULT_POSITION_FILE),
+        help="Path to persisted gantry_position.json (default: pi/gantry_position.json)",
+    )
+    parser.add_argument(
+        "--allow-uncalibrated",
+        action="store_true",
+        help="Allow running uncalibrated at (0, 0, 0) for simulation",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Log G-code without connecting to serial hardware")
     parser.add_argument("--home", action="store_true", help="Run GRBL homing cycle ($H) on startup")
     parser.add_argument("--unlock", action="store_true", help="Send GRBL alarm unlock ($X) on startup")
@@ -201,26 +227,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     base = GantryConfig()
-    config = replace(
+    base = replace(
         base,
         grbl=replace(base.grbl, port=args.port, baud_rate=args.baud),
         gripper_dwell_s=0.0 if args.dry_run else base.gripper_dwell_s,
     )
+    try:
+        config, axis_directions, initial_position, pos_cb, _ = load_calibrated_runtime(
+            base,
+            Path(args.axis_calibration),
+            Path(args.position_file),
+            allow_uncalibrated=args.allow_uncalibrated,
+        )
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}")
+        return 1
 
     drop_planner = DropGridPlanner(config.drop_grid, config.workspace)
     gripper = GripperController(dwell_s=config.gripper_dwell_s)
     grbl: BaseGrblController = (
-        MockGrblController(config.grbl, config.workspace)
+        MockGrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
         if args.dry_run
-        else GrblController(config.grbl, config.workspace)
+        else GrblController(
+            config.grbl,
+            config.workspace,
+            axis_directions=axis_directions,
+            initial_position=initial_position,
+            position_callback=pos_cb,
+        )
     )
 
     with grbl:
-        grbl.initialize(
-            home=args.home,
-            unlock=args.unlock,
-            configure_grbl_limits=args.configure_grbl,
-        )
+        try:
+            grbl.initialize(
+                home=args.home,
+                unlock=args.unlock,
+                configure_grbl_limits=args.configure_grbl,
+                allow_alarm=True,
+            )
+        except (GrblAlarmError, GrblError):
+            grbl.soft_reset()
+            grbl.initialize(
+                home=args.home,
+                unlock=args.unlock,
+                configure_grbl_limits=args.configure_grbl,
+                allow_alarm=True,
+            )
+
+        status = grbl.get_detailed_status()
+        if status.state == "Alarm" or status.limit_pins:
+            if not handle_limit_switch_intervention(grbl):
+                return 2
+
         orchestrator = GantryOrchestrator(config, grbl, gripper, drop_planner)
         session = ManualCameraSession(config, grbl, orchestrator, drop_planner)
 
@@ -235,6 +299,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             try:
                 keep_running, message = session.process_line(line)
+            except GrblAlarmError as exc:
+                if not handle_limit_switch_intervention(grbl, from_alarm_exc=exc):
+                    return 2
+                continue
             except (ValueError, GrblError) as exc:
                 print(f"Error: {exc}")
                 continue

@@ -1,3 +1,6 @@
 grbl-Mega-1.1f.20170802/
 unused/
 __pycache__/
+pi/axis_calibration.json
+pi/gantry_position.json
+pi/calibration.json
