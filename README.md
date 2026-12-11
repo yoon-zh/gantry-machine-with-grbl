@@ -98,6 +98,7 @@ Interactive commands at `jog> `:
 - `pos` (or `?`) — read live GRBL state, `(X, Y, Z)` position, and limit pin states
 - `limits` (or `lim`) — print `X (D10)`, `Y (D11)`, `Z (D12)` limit-switch states (`TRIGGERED`/`CLEAR`)
 - `watch` — poll and print limit-switch transitions live until `Ctrl-C`
+- `en` / `enable` / `disable [ms]` / `toggle-enable` / `invert-enable [0|1]` — check and toggle the shared stepper Enable pin on `D13` (onboard Mega `L` LED, `$1` idle lock, `$4` polarity)
 - `backoff <axis> <mm>` — carefully jog off a triggered switch when its side is unknown (`<= 10 mm`)
 - `step <mm>` — change default step size (default `1.0 mm`)
 - `zero` — set current physical position as work origin `(0, 0, 0)` via `G92`

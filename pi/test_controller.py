@@ -799,5 +799,143 @@ class TestLimitSwitchSupport(unittest.TestCase):
             )
 
 
+class TestStepperEnableSupport(unittest.TestCase):
+    def test_enable_status_defaults_and_enable_disable_cycle(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            # Default $1=25, $4=0, Idle -> DISABLED at idle, D13 HIGH (5V), L LED ON
+            grbl.sent_commands.clear()
+            keep, status_out = session.process_line("en")
+            self.assertTrue(keep)
+            self.assertIn("DISABLED at idle", status_out)
+            self.assertIn("HIGH (5V)", status_out)
+            self.assertIn("Mega 'L' LED: ON", status_out)
+            self.assertEqual(grbl.sent_commands, ["$$"])
+
+            # enable -> $1=255 + soft reset + modal restore -> ENABLED, D13 LOW (0V), L LED OFF
+            grbl.sent_commands.clear()
+            _, en_out = session.process_line("enable")
+            self.assertIn("Steppers set to ENABLED at idle ($1=255", en_out)
+            self.assertIn("ENABLED (holding torque ON at idle)", en_out)
+            self.assertIn("LOW (0V)", en_out)
+            self.assertIn("Mega 'L' LED: OFF", en_out)
+            self.assertEqual(grbl.settings[1], "255")
+            self.assertEqual(grbl.sent_commands, ["$$", "$1=255", "<CTRL-X>", "G21", "G90", "G94"])
+
+            # Repeating enable is idempotent (no extra EEPROM write or reset)
+            grbl.sent_commands.clear()
+            _, en_again = session.process_line("enable")
+            self.assertIn("already ENABLED at idle ($1=255)", en_again)
+            self.assertEqual(grbl.sent_commands, ["$$"])
+
+            # disable restores saved 25 ms delay
+            grbl.sent_commands.clear()
+            _, dis_out = session.process_line("disable")
+            self.assertIn("Steppers set to DISABLED at idle ($1=25 ms", dis_out)
+            self.assertIn("DISABLED at idle", dis_out)
+            self.assertIn("HIGH (5V)", dis_out)
+            self.assertEqual(grbl.settings[1], "25")
+            self.assertEqual(grbl.sent_commands, ["$$", "$1=25", "<CTRL-X>", "G21", "G90", "G94"])
+
+    def test_disable_custom_delay_validation_and_persistence(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            with self.assertRaises(ValueError):
+                session.process_line("disable 255")
+            with self.assertRaises(ValueError):
+                session.process_line("disable -1")
+
+            _, custom_out = session.process_line("disable 50")
+            self.assertIn("$1=50 ms", custom_out)
+            self.assertEqual(grbl.settings[1], "50")
+
+            # enable then disable remembers custom 50 ms delay
+            session.process_line("enable")
+            self.assertEqual(grbl.settings[1], "255")
+            _, restored_out = session.process_line("disable")
+            self.assertIn("$1=50 ms", restored_out)
+            self.assertEqual(grbl.settings[1], "50")
+
+    def test_toggle_enable_and_invert_enable(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            # toggle-enable flips 25 -> 255 -> 25
+            _, t1 = session.process_line("toggle-enable")
+            self.assertEqual(grbl.settings[1], "255")
+            self.assertIn("ENABLED (holding torque ON at idle)", t1)
+
+            _, t2 = session.process_line("toggle-enable")
+            self.assertEqual(grbl.settings[1], "25")
+            self.assertIn("DISABLED at idle", t2)
+
+            # invert-enable flips $4=0 -> $4=1 (disabled becomes LOW 0V / LED OFF)
+            grbl.sent_commands.clear()
+            _, inv_on = session.process_line("invert-enable")
+            self.assertEqual(grbl.settings[4], "1")
+            self.assertIn("Polarity ($4): 1 (active-HIGH enable)", inv_on)
+            self.assertIn("LOW (0V)", inv_on)
+            self.assertIn("Mega 'L' LED: OFF", inv_on)
+            self.assertEqual(grbl.sent_commands, ["$$", "$4=1", "<CTRL-X>", "G21", "G90", "G94"])
+
+            # With $4=1 and enabled ($1=255), D13 is HIGH (5V) / LED ON
+            _, en_inv = session.process_line("enable")
+            self.assertIn("HIGH (5V)", en_inv)
+            self.assertIn("Mega 'L' LED: ON", en_inv)
+
+            # Explicit invert-enable 0 restores $4=0
+            _, inv_off = session.process_line("invert-enable 0")
+            self.assertEqual(grbl.settings[4], "0")
+            self.assertIn("Polarity ($4): 0 (active-LOW enable (default))", inv_off)
+            self.assertIn("LOW (0V)", inv_off)
+
+    def test_sleep_and_alarm_edge_cases_for_enable_commands(self) -> None:
+        cfg = GantryConfig()
+        grbl = MockGrblController(cfg.grbl, cfg.workspace)
+        with grbl:
+            grbl.initialize()
+            session = AxisJogSession(cfg, grbl, step_mm=1.0)
+
+            # In Sleep state, 'en' must NOT send $$ and must report Sleep/DISABLED
+            grbl.send_command("$SLP")
+            grbl.sent_commands.clear()
+            _, sleep_status = session.process_line("en")
+            self.assertIn("GRBL State   : Sleep", sleep_status)
+            self.assertIn("DISABLED (Sleep mode", sleep_status)
+            self.assertIn("HIGH (5V)", sleep_status)
+            self.assertEqual(grbl.sent_commands, [])
+
+            # 'enable' in Sleep wakes via Ctrl-X first before $$ and $1=255
+            _, wake_en = session.process_line("enable")
+            self.assertEqual(grbl.state, "Idle")
+            self.assertEqual(grbl.settings[1], "255")
+            self.assertIn("ENABLED (holding torque ON at idle)", wake_en)
+            self.assertEqual(
+                grbl.sent_commands,
+                ["<CTRL-X>", "$$", "$1=255", "<CTRL-X>", "G21", "G90", "G94"],
+            )
+
+            # In Alarm after reset (active limit pin + $21=1), 'disable' skips G21/G90/G94
+            grbl.configure_hard_limits(enable=True, invert_pins=False)
+            grbl.active_limit_pins.add("X")
+            grbl.state = "Alarm"
+            grbl.sent_commands.clear()
+            _, alarm_dis = session.process_line("disable")
+            self.assertEqual(grbl.state, "Alarm")
+            self.assertIn("DISABLED at idle", alarm_dis)
+            self.assertEqual(grbl.sent_commands, ["$$", "$1=25", "<CTRL-X>"])
+
+
 if __name__ == "__main__":
     unittest.main()

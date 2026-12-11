@@ -34,6 +34,9 @@ from grbl_controller import (
 
 
 LIMIT_SWITCH_PINS: Dict[str, str] = {"x": "D10", "y": "D11", "z": "D12"}
+STEPPER_ENABLE_PIN: str = "D13"
+DEFAULT_IDLE_LOCK_TIME_MS: int = 25
+ALWAYS_ENABLED_IDLE_LOCK_TIME: int = 255
 MAX_BACKOFF_STEP_MM: float = 10.0
 
 HELP_TEXT = """\
@@ -48,6 +51,11 @@ Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
   pos | p | ?        Read current GRBL state, (X, Y, Z) position, and limit pins
   limits | lim       Show live X (D10), Y (D11), Z (D12) limit-switch states
   watch              Poll and print limit-switch transitions live until Ctrl-C
+  en | enable-status Show D13 enable state ($1, $4), expected voltage, and Mega 'L' LED
+  enable             Hold steppers ENABLED at idle ($1=255 + soft reset)
+  disable [ms]       Disable steppers at idle ($1=<ms>, default 25 ms + soft reset)
+  toggle-enable      Toggle steppers between always-enabled ($1=255) and idle-disabled
+  invert-enable [0|1] Flip or set GRBL $4 enable polarity (+ soft reset to update D13)
   backoff <ax> <mm>  Carefully jog off a triggered switch when side is unknown (<= 10 mm)
   step <mm>          Change default step size for +x/-x/+y/-y/+z/-z (default: 1.0 mm)
   zero               Set current physical position as work origin (G92 X0 Y0 Z0)
@@ -60,6 +68,8 @@ Axis jog & position commands (default step = 1.0 mm, max speed = 10 mm/s):
 
 Limit switches (CPU_MAP_2560_INITIAL):
   X -> D10, Y -> D11, Z -> D12 (SN04-N NPN-NO active-LOW: $5=0, hard limits $21=1).
+Enable pin (CPU_MAP_2560_INITIAL):
+  Shared stepper EN -> D13 (Mega onboard 'L' LED; $4=0 active-LOW, $1=255 always on).
 Tip: If an axis moves in the opposite direction of +1 mm, invert its direction in GRBL
      using the $3 direction-invert bitmask (bit 0 = X [+1], bit 1 = Y [+2], bit 2 = Z [+4]).
 """
@@ -122,6 +132,8 @@ class AxisJogSession:
         self.manage_hard_limits = bool(manage_hard_limits)
         self._configured_limit_sides: Dict[str, int] = dict(limit_sides or {})
         self._blocked_dir: Dict[str, int] = {}
+        self._saved_idle_delay_ms: int = DEFAULT_IDLE_LOCK_TIME_MS
+        self._cached_invert_enable: bool = False
 
     def _effective_blocked_dir(self, axis: str) -> Optional[int]:
         if axis in self._blocked_dir:
@@ -200,6 +212,173 @@ class AxisJogSession:
         except KeyboardInterrupt:
             print()
         return "Stopped watching limit switches."
+
+    @staticmethod
+    def _parse_grbl_int(settings: Dict[int, str], key: int, default: int) -> int:
+        raw = settings.get(key)
+        if raw is None:
+            return default
+        return int(float(raw))
+
+    def _refresh_after_enable_change(self) -> GrblStatus:
+        """Soft-reset GRBL so $1/$4 changes take effect on D13 and restore modal state if Idle."""
+        self.grbl.soft_reset()
+        status = self.grbl.get_detailed_status()
+        if status.state == "Idle":
+            self.grbl.ensure_modal_state()
+        return status
+
+    def _wake_if_sleep(self) -> GrblStatus:
+        status = self.grbl.get_detailed_status()
+        if status.state == "Sleep":
+            self.grbl.soft_reset()
+            status = self.grbl.get_detailed_status()
+        return status
+
+    def format_enable_status(
+        self,
+        status: Optional[GrblStatus] = None,
+        settings: Optional[Dict[int, str]] = None,
+    ) -> str:
+        current = status or self.grbl.get_detailed_status()
+        if current.state == "Sleep" and settings is None:
+            d13_high = True ^ self._cached_invert_enable
+            d13_level = "HIGH (5V)" if d13_high else "LOW (0V)"
+            led_state = "ON" if d13_high else "OFF"
+            polarity_desc = (
+                "active-HIGH enable"
+                if self._cached_invert_enable
+                else "active-LOW enable (default)"
+            )
+            return "\n".join(
+                [
+                    f"Enable Pin ({STEPPER_ENABLE_PIN} / PORTB7, CPU_MAP_2560_INITIAL):",
+                    f"  GRBL State   : {current.state}",
+                    f"  Polarity ($4): {int(self._cached_invert_enable)} ({polarity_desc}, cached)",
+                    "  Steppers     : DISABLED (Sleep mode — run 'reset' or 'enable' to wake)",
+                    f"  Expected {STEPPER_ENABLE_PIN} : {d13_level} | Mega 'L' LED: {led_state}",
+                ]
+            )
+
+        cfg_map = settings if settings is not None else self.grbl.read_settings()
+        idle_ms = self._parse_grbl_int(cfg_map, 1, DEFAULT_IDLE_LOCK_TIME_MS)
+        invert_enable = self._parse_grbl_int(cfg_map, 4, 0) != 0
+
+        self._cached_invert_enable = invert_enable
+        if 0 <= idle_ms < ALWAYS_ENABLED_IDLE_LOCK_TIME:
+            self._saved_idle_delay_ms = idle_ms
+
+        if current.state == "Sleep":
+            steppers_enabled = False
+            stepper_desc = "DISABLED (Sleep mode)"
+        elif current.state in ("Run", "Jog", "Home"):
+            steppers_enabled = True
+            stepper_desc = "ENABLED (in motion)"
+        elif idle_ms == ALWAYS_ENABLED_IDLE_LOCK_TIME:
+            steppers_enabled = True
+            stepper_desc = (
+                "ENABLED (holding torque ON; Alarm lock active)"
+                if current.state == "Alarm"
+                else "ENABLED (holding torque ON at idle)"
+            )
+        else:
+            steppers_enabled = False
+            stepper_desc = (
+                f"DISABLED at idle (shafts free; auto-enables during motion + {idle_ms} ms)"
+            )
+
+        d13_high = (not steppers_enabled) ^ invert_enable
+        d13_level = "HIGH (5V)" if d13_high else "LOW (0V)"
+        led_state = "ON" if d13_high else "OFF"
+        polarity_desc = (
+            "active-HIGH enable" if invert_enable else "active-LOW enable (default)"
+        )
+        idle_desc = (
+            "always enabled at idle"
+            if idle_ms == ALWAYS_ENABLED_IDLE_LOCK_TIME
+            else f"{idle_ms} ms idle delay"
+        )
+
+        return "\n".join(
+            [
+                f"Enable Pin ({STEPPER_ENABLE_PIN} / PORTB7, CPU_MAP_2560_INITIAL):",
+                f"  GRBL State   : {current.state}",
+                f"  Idle Lock ($1): {idle_ms} ({idle_desc})",
+                f"  Polarity ($4): {int(invert_enable)} ({polarity_desc})",
+                f"  Steppers     : {stepper_desc}",
+                f"  Expected {STEPPER_ENABLE_PIN} : {d13_level} | Mega 'L' LED: {led_state}",
+            ]
+        )
+
+    def _set_stepper_enable(
+        self, enable: bool, idle_delay_ms: Optional[int] = None
+    ) -> str:
+        status = self._wake_if_sleep()
+        settings = self.grbl.read_settings()
+        idle_ms = self._parse_grbl_int(settings, 1, DEFAULT_IDLE_LOCK_TIME_MS)
+        if 0 <= idle_ms < ALWAYS_ENABLED_IDLE_LOCK_TIME:
+            self._saved_idle_delay_ms = idle_ms
+
+        if enable:
+            target_idle = ALWAYS_ENABLED_IDLE_LOCK_TIME
+        elif idle_delay_ms is not None:
+            if not (0 <= idle_delay_ms < ALWAYS_ENABLED_IDLE_LOCK_TIME):
+                raise ValueError(
+                    f"Idle delay must be between 0 and {ALWAYS_ENABLED_IDLE_LOCK_TIME - 1} ms (got {idle_delay_ms})."
+                )
+            target_idle = idle_delay_ms
+        else:
+            target_idle = self._saved_idle_delay_ms
+
+        if idle_ms == target_idle and status.state == "Idle":
+            state_word = "ENABLED" if enable else "DISABLED"
+            return (
+                f"Steppers are already {state_word} at idle ($1={target_idle}).\n"
+                f"{self.format_enable_status(status=status, settings=settings)}"
+            )
+
+        if idle_ms != target_idle:
+            self.grbl.send_command(f"$1={target_idle}")
+
+        post_status = self._refresh_after_enable_change()
+        updated_settings = dict(settings)
+        updated_settings[1] = str(target_idle)
+        action_msg = (
+            f"Steppers set to ENABLED at idle ($1={target_idle}, soft-reset applied)."
+            if enable
+            else f"Steppers set to DISABLED at idle ($1={target_idle} ms, soft-reset applied)."
+        )
+        return (
+            f"{action_msg}\n"
+            f"{self.format_enable_status(status=post_status, settings=updated_settings)}"
+        )
+
+    def _toggle_stepper_enable(self) -> str:
+        self._wake_if_sleep()
+        settings = self.grbl.read_settings()
+        idle_ms = self._parse_grbl_int(settings, 1, DEFAULT_IDLE_LOCK_TIME_MS)
+        return self._set_stepper_enable(enable=(idle_ms != ALWAYS_ENABLED_IDLE_LOCK_TIME))
+
+    def _set_invert_enable(self, target: Optional[bool] = None) -> str:
+        status = self._wake_if_sleep()
+        settings = self.grbl.read_settings()
+        cur_inv = self._parse_grbl_int(settings, 4, 0) != 0
+        new_inv = (not cur_inv) if target is None else bool(target)
+
+        if new_inv == cur_inv and status.state == "Idle":
+            return (
+                f"Enable polarity is already $4={int(cur_inv)}.\n"
+                f"{self.format_enable_status(status=status, settings=settings)}"
+            )
+
+        self.grbl.send_command(f"$4={int(new_inv)}")
+        post_status = self._refresh_after_enable_change()
+        updated_settings = dict(settings)
+        updated_settings[4] = str(int(new_inv))
+        return (
+            f"Updated enable polarity to $4={int(new_inv)} (soft-reset applied).\n"
+            f"{self.format_enable_status(status=post_status, settings=updated_settings)}"
+        )
 
     def _jog_axis(
         self,
@@ -367,6 +546,28 @@ class AxisJogSession:
 
         if cmd == "watch":
             return True, self.watch_limits()
+
+        if cmd in ("en", "enable-status", "en-status"):
+            return True, self.format_enable_status()
+
+        if cmd == "enable":
+            return True, self._set_stepper_enable(enable=True)
+
+        if cmd == "disable":
+            if len(tokens) > 2:
+                return True, "Usage: disable [ms]  (0..254, default: previous or 25 ms)"
+            delay_ms = int(tokens[1]) if len(tokens) == 2 else None
+            return True, self._set_stepper_enable(enable=False, idle_delay_ms=delay_ms)
+
+        if cmd in ("toggle-enable", "toggle-en"):
+            return True, self._toggle_stepper_enable()
+
+        if cmd in ("invert-enable", "invert-en"):
+            if len(tokens) == 1:
+                return True, self._set_invert_enable(target=None)
+            if len(tokens) == 2 and tokens[1] in ("0", "1"):
+                return True, self._set_invert_enable(target=(tokens[1] == "1"))
+            return True, "Usage: invert-enable [0|1]"
 
         if cmd == "reset":
             self.grbl.soft_reset()
@@ -546,12 +747,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print("\n=== Gantry Axis Jog & Direction Test (+/-1 mm) ===")
         print("Limit Pins  : X=D10, Y=D11, Z=D12 (CPU_MAP_2560_INITIAL)")
+        print("Enable Pin  : D13 (CPU_MAP_2560_INITIAL, Mega 'L' LED)")
         if limit_cfg is not None:
             print(f"GRBL Limits : $5={limit_cfg[5]} (invert), $21={limit_cfg[21]} (hard limits)")
         else:
             print("GRBL Limits : unchanged (--no-hard-limits)")
         print(HELP_TEXT)
         print(session.format_limits())
+        print(session.format_enable_status())
         print(f"Initial -> {session.format_position()}\n")
 
         while True:

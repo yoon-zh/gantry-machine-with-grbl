@@ -696,7 +696,7 @@ class MockGrblController(BaseGrblController):
         self.connected: bool = False
         self.state: str = "Idle"
         self.active_limit_pins: set[str] = set()
-        self.settings: Dict[int, str] = {5: "0", 21: "0", 22: "0"}
+        self.settings: Dict[int, str] = {1: "25", 4: "0", 5: "0", 21: "0", 22: "0"}
         self.soft_reset_count: int = 0
 
     def connect(self) -> None:
@@ -729,6 +729,8 @@ class MockGrblController(BaseGrblController):
                     self.state = "Idle"
             elif upper == "$H":
                 self.state = "Idle"
+            elif upper == "$SLP":
+                self.state = "Sleep"
         return "ok"
 
     def read_settings(self) -> Dict[int, str]:
@@ -751,6 +753,9 @@ class MockGrblController(BaseGrblController):
                 "[MSG:Check Limits]",
                 "[MSG:'$H'|'$X' to unlock]",
             ]
+        if self.state == "Sleep":
+            self.state = "Idle"
+            return ["Grbl 1.1f ['$' for help]"]
         if self.state == "Alarm":
             return ["Grbl 1.1f ['$' for help]", "[MSG:'$H'|'$X' to unlock]"]
         return ["Grbl 1.1f ['$' for help]"]
